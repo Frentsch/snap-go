@@ -1,0 +1,25 @@
+version: v2
+modules:
+  # The SNAP control API and the interim endhost API definitions.
+  - path: proto
+  # Unmodified copies of the scionproto definitions that the endhost API
+  # imports. They are only used to resolve imports; their Go code comes from
+  # github.com/scionproto/scion/pkg/proto.
+  - path: third_party/scion
+lint:
+  use:
+    - STANDARD
+  except:
+    - COMMENT_FIELD
+    - COMMENT_MESSAGE
+    - COMMENT_ENUM
+    - COMMENT_ENUM_VALUE
+    - COMMENT_ONEOF
+    - COMMENT_RPC
+  ignore:
+    - third_party
+  ignore_only:
+    # The service names are part of the RPC paths that existing servers
+    # (scion-sdk, PocketSCION) define.
+    SERVICE_SUFFIX:
+      - proto/anapaya/snap/v1

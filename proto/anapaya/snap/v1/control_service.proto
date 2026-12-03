@@ -1,0 +1,66 @@
+// Copyright 2025 Anapaya Systems
+// Copyright 2026 ETH Zurich
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// The SNAP control plane API. It is defined by Anapaya's scion-sdk
+// (crates/snap/snap-control/protobuf/anapaya/snap/v1/control_service.proto).
+// The package name is anapaya.snap.v1 because the RPC paths contain it.
+
+syntax = "proto3";
+
+option go_package = "github.com/frentsch/snap-go/gen/anapaya/snap/v1;snapv1";
+
+package anapaya.snap.v1;
+
+// SnapControl is the control plane of a SNAP.
+service SnapControl {
+  // GetSnapDataPlaneAddress returns the SNAP data plane details for the
+  // client to connect to.
+  rpc GetSnapDataPlaneAddress(GetSnapDataPlaneAddressRequest)
+      returns (GetSnapDataPlaneAddressResponse) {}
+  // RegisterSnapTunIdentity registers a static identity for a snaptun
+  // connection.
+  rpc RegisterSnapTunIdentity(RegisterSnapTunIdentityRequest)
+      returns (RegisterSnapTunIdentityResponse) {}
+}
+
+// GetSnapDataPlaneAddressRequest requests the SNAP data plane details.
+message GetSnapDataPlaneAddressRequest {}
+
+// GetSnapDataPlaneAddressResponse contains the SNAP data plane details.
+message GetSnapDataPlaneAddressResponse {
+  // The UDP endpoint (host:port) of the SNAP data plane. The host can either
+  // be an IP address or a hostname.
+  string address = 1;
+  // The URL of the snaptun control plane API. This can be the same as the
+  // SNAP control plane URL.
+  optional string snap_tun_control_address = 2;
+  // The static x25519 public key of the snaptun server.
+  optional bytes snap_static_x25519 = 3;
+}
+
+// RegisterSnapTunIdentityRequest registers a static identity for a snaptun
+// connection.
+message RegisterSnapTunIdentityRequest {
+  // The static x25519 public key of the client.
+  bytes initiator_static_x25519 = 1;
+  // The client's pre-shared key share. Either 32 bytes or all 0 bytes.
+  bytes psk_share = 2;
+}
+
+// RegisterSnapTunIdentityResponse is the response to a registration.
+message RegisterSnapTunIdentityResponse {
+  // The server's pre-shared key share. Either 32 bytes or all 0 bytes.
+  bytes psk_share = 1;
+}
