@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/scionproto/scion/pkg/snet"
 	"github.com/scionproto/scion/private/app/flag"
 
+	"github.com/frentsch/snap-go/aa"
 	"github.com/frentsch/snap-go/endhost"
 	"github.com/frentsch/snap-go/underlay"
 )
@@ -33,6 +35,8 @@ const (
 	endhostAPIEnv   = "SCION_ENDHOST_API"
 	endhostTokenEnv = "SCION_ENDHOST_TOKEN"
 	underlayEnv     = "SCION_UNDERLAY"
+	aaURLEnv        = "SCION_AA_URL"
+	apiKeyEnv       = "SCION_AA_API_KEY"
 
 	// connectTimeout bounds the initial ListUnderlays call.
 	connectTimeout = 5 * time.Second
@@ -48,6 +52,12 @@ type environment struct {
 	endhostToken string
 	underlay     string
 	underlayFlag *pflag.Flag
+	aaURL        string
+	aaFlag       *pflag.Flag
+	apiKey       string
+
+	// tokenSource is set by Connect.
+	tokenSource endhost.TokenSource
 }
 
 // Register registers the flags of the scion tool and of scion-snap.
@@ -56,7 +66,8 @@ func (e *environment) Register(fs *pflag.FlagSet) {
 	fs.StringVar(&e.endhostAPI, "endhost-api", "",
 		`Get paths from the SCION endhost API at the specified URL instead of a
 daemon or the local topology.json. The bearer token, for example a SNAP token,
-is read from the `+endhostTokenEnv+` environment variable.
+is read from the `+endhostTokenEnv+` environment variable, or obtained from the
+AA with --aa.
 --sciond takes priority over --endhost-api, which takes priority over --config-dir.
 (default $`+endhostAPIEnv+`)`)
 	e.endhostFlag = fs.Lookup("endhost-api")
@@ -65,6 +76,12 @@ is read from the `+endhostTokenEnv+` environment variable.
 "auto" uses a SNAP if the local AS offers SNAPs but no UDP routers.
 (default $`+underlayEnv+` or "auto")`)
 	e.underlayFlag = fs.Lookup("underlay")
+	fs.StringVar(&e.aaURL, "aa", "",
+		`Get SNAP tokens from the Anapaya AA at the specified URL in exchange for the
+API key in the `+apiKeyEnv+` environment variable, instead of using a fixed
+token from `+endhostTokenEnv+`. The tokens are renewed before they expire.
+(default $`+aaURLEnv+`)`)
+	e.aaFlag = fs.Lookup("aa")
 }
 
 // LoadExternalVars loads the scion tool's environment and the endhost API
@@ -79,14 +96,27 @@ func (e *environment) LoadExternalVars() error {
 	if v, ok := os.LookupEnv(underlayEnv); ok && !e.underlayFlag.Changed {
 		e.underlay = v
 	}
-	// The token is not a flag, so that it does not appear in the process list.
+	if v, ok := os.LookupEnv(aaURLEnv); ok && !e.aaFlag.Changed {
+		e.aaURL = v
+	}
+	// The token and the API key are not flags, so that they do not appear in
+	// the process list.
 	e.endhostToken = os.Getenv(endhostTokenEnv)
+	e.apiKey = os.Getenv(apiKeyEnv)
 	return nil
 }
 
 // Validate accepts an endhost API as an alternative to --sciond and
 // --config-dir.
 func (e *environment) Validate() error {
+	switch {
+	case e.endhostToken != "" && e.apiKey != "":
+		return fmt.Errorf("set either %s or %s, not both", endhostTokenEnv, apiKeyEnv)
+	case e.apiKey != "" && e.aaURL == "":
+		return fmt.Errorf("%s requires --aa or %s", apiKeyEnv, aaURLEnv)
+	case e.aaURL != "" && e.apiKey == "":
+		return fmt.Errorf("--aa requires the API key in %s", apiKeyEnv)
+	}
 	if e.EndhostAPI() != "" {
 		return nil
 	}
@@ -98,9 +128,25 @@ func (e *environment) EndhostAPI() string {
 	return e.endhostAPI
 }
 
-// TokenSource returns the bearer token for the endhost API and the SNAP.
-func (e *environment) TokenSource() endhost.TokenSource {
-	return endhost.StaticToken(e.endhostToken)
+// newTokenSource returns the source of the bearer token for the endhost API
+// and the SNAP: the AA with the API key, a fixed token, or nil.
+func (e *environment) newTokenSource(ctx context.Context) (endhost.TokenSource, error) {
+	switch {
+	case e.apiKey != "":
+		client, err := aa.NewClient(e.aaURL)
+		if err != nil {
+			return nil, err
+		}
+		ts, err := aa.NewTokenSource(ctx, client, e.apiKey)
+		if err != nil {
+			return nil, err
+		}
+		return ts, nil
+	case e.endhostToken != "":
+		return endhost.StaticToken(e.endhostToken), nil
+	default:
+		return nil, nil
+	}
 }
 
 // Connect returns the connector for paths and local AS information:
@@ -115,9 +161,14 @@ func (e *environment) Connect(ctx context.Context) (daemon.Connector, error) {
 			daemon.WithConfigDir(e.ConfigDir()),
 		)
 	}
+	ts, err := e.newTokenSource(ctx)
+	if err != nil {
+		return nil, err
+	}
+	e.tokenSource = ts
 	var opts []endhost.Option
-	if e.endhostToken != "" {
-		opts = append(opts, endhost.WithTokenSource(e.TokenSource()))
+	if ts != nil {
+		opts = append(opts, endhost.WithTokenSource(ts))
 	}
 	client, err := endhost.NewClient(e.EndhostAPI(), opts...)
 	if err != nil {
@@ -139,5 +190,5 @@ func (e *environment) Underlay(
 	if err != nil {
 		return nil, err
 	}
-	return underlay.Select(ctx, sd, mode, e.TokenSource())
+	return underlay.Select(ctx, sd, mode, e.tokenSource)
 }
