@@ -18,7 +18,7 @@ Working name; meant for the scionproto-contrib organization.
 | --- | --- |
 | `snap` | `snap.Dialer`: an `snet.UnderlayDialer` that opens SCION sockets through a SNAP tunnel and keeps the tunnel identity registered; the SNAP control client (`GetSnapDataPlaneAddress`, `RegisterSnapTunIdentity`) |
 | `aa` | `aa.TokenSource`: SNAP tokens from the Anapaya AA in exchange for an API key, renewed before they expire |
-| `snap/snaptun` | The WireGuard-format tunnel: handshake, transport, replay window, sessions |
+| `snap/snaptun` | The WireGuard-format tunnel: handshake, transport, replay window, sessions. `snaptun.Tunnel` is the client; `snaptun.Server` is the responder of a SNAP data plane (first part of the Go SNAP server) |
 | `underlay` | `underlay.Select`: picks a SNAP or the UDP underlay from what the endhost API reports |
 | `endhost` | **Interim** SCION endhost API client (`ListUnderlays`, `ListSegments`) and `endhost.Connector`, a `daemon.Connector` that replaces the daemon |
 | `endhost/endhosttest` | A fake endhost API server for tests |

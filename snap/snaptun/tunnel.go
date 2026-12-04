@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package snaptun implements the client side of the SNAP tunnel (snaptun-ng).
+// Package snaptun implements the SNAP tunnel (snaptun-ng): the client side
+// (Tunnel) and the responder side of a SNAP data plane (Server).
 //
 // The tunnel uses the WireGuard messages and the WireGuard Noise IKpsk2
 // handshake. It differs from WireGuard in one point: the handshake response

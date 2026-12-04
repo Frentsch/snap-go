@@ -357,3 +357,144 @@ func decryptCookie(reply cookieReply, peer Key, mac1 [16]byte) ([]byte, error) {
 	}
 	return cookie, nil
 }
+
+// receivedInitiation is an authenticated handshake initiation, as the
+// responder sees it.
+type receivedInitiation struct {
+	senderIndex uint32
+	// peer is the static public key of the initiator.
+	peer      Key
+	timestamp [12]byte
+	ephemeral Key
+	chainKey  Key
+	hash      Key
+}
+
+// verifyInitMAC1 checks mac1 of a handshake initiation to the responder with
+// the static public key server, and returns mac1.
+func verifyInitMAC1(pkt []byte, server Key) ([16]byte, bool) {
+	if len(pkt) != handshakeInitLen || messageType(pkt) != typeHandshakeInit {
+		return [16]byte{}, false
+	}
+	key := hashOf(labelMAC1, server[:])
+	want := mac16(key[:], pkt[:handshakeInitMAC1Off])
+	var got [16]byte
+	copy(got[:], pkt[handshakeInitMAC1Off:handshakeInitMAC2Off])
+	return got, subtle.ConstantTimeCompare(want[:], got[:]) == 1
+}
+
+// verifyMAC2 checks mac2 of a handshake initiation against a cookie.
+func verifyMAC2(pkt []byte, cookie []byte) bool {
+	want := mac16(cookie, pkt[:handshakeInitMAC2Off])
+	return subtle.ConstantTimeCompare(want[:], pkt[handshakeInitMAC2Off:handshakeInitLen]) == 1
+}
+
+// consumeInitiation authenticates a handshake initiation to the responder
+// id. It proves that the initiator holds the private key of its static key.
+// The caller checks mac1 and mac2 first.
+func consumeInitiation(id Identity, pkt []byte) (*receivedInitiation, error) {
+	if len(pkt) != handshakeInitLen || messageType(pkt) != typeHandshakeInit {
+		return nil, serrors.New("not a handshake initiation")
+	}
+	var ei Key
+	copy(ei[:], pkt[8:40])
+	ck := initialChainKey
+	h := mixHash(initialHash, id.Public[:])
+	h = mixHash(h, ei[:])
+	ck = kdf1(ck, ei[:])
+	es, err := dh(id.Private, ei)
+	if err != nil {
+		return nil, err
+	}
+	ck, key := kdf2(ck, es[:])
+	staticPlain, err := open(key, 0, nil, pkt[40:88], h[:])
+	if err != nil {
+		return nil, err
+	}
+	h = mixHash(h, pkt[40:88])
+	var peer Key
+	copy(peer[:], staticPlain)
+	ss, err := dh(id.Private, peer)
+	if err != nil {
+		return nil, err
+	}
+	ck, key = kdf2(ck, ss[:])
+	ts, err := open(key, 0, nil, pkt[88:116], h[:])
+	if err != nil {
+		return nil, err
+	}
+	h = mixHash(h, pkt[88:116])
+	r := &receivedInitiation{
+		senderIndex: binary.LittleEndian.Uint32(pkt[4:]),
+		peer:        peer,
+		ephemeral:   ei,
+		chainKey:    ck,
+		hash:        h,
+	}
+	copy(r.timestamp[:], ts)
+	return r, nil
+}
+
+// respond creates the handshake response that assigns the client the
+// address assigned, and returns it with the responder's session keys.
+func (r *receivedInitiation) respond(
+	localIndex uint32,
+	psk Key,
+	assigned addrPort20,
+) ([]byte, sessionKeys, error) {
+	var er Key
+	if _, err := rand.Read(er[:]); err != nil {
+		return nil, sessionKeys{}, serrors.Wrap("generating ephemeral key", err)
+	}
+	erPub, err := curve25519.X25519(er[:], curve25519.Basepoint)
+	if err != nil {
+		return nil, sessionKeys{}, serrors.Wrap("deriving ephemeral key", err)
+	}
+	h := mixHash(r.hash, erPub)
+	ck := kdf1(r.chainKey, erPub)
+	ee, err := dh(er, r.ephemeral)
+	if err != nil {
+		return nil, sessionKeys{}, err
+	}
+	ck = kdf1(ck, ee[:])
+	se, err := dh(er, r.peer)
+	if err != nil {
+		return nil, sessionKeys{}, err
+	}
+	ck = kdf1(ck, se[:])
+	ck, tau, key := kdf3(ck, psk[:])
+	h = mixHash(h, tau[:])
+	encAddr := seal(key, 0, nil, assigned[:], h[:])
+
+	pkt := make([]byte, handshakeResponseLen)
+	binary.LittleEndian.PutUint32(pkt[0:], typeHandshakeResponse)
+	binary.LittleEndian.PutUint32(pkt[4:], localIndex)
+	binary.LittleEndian.PutUint32(pkt[8:], r.senderIndex)
+	copy(pkt[12:], erPub)
+	copy(pkt[44:], encAddr)
+	mac1Key := hashOf(labelMAC1, r.peer[:])
+	mac1 := mac16(mac1Key[:], pkt[:handshakeResponseMAC1Off])
+	copy(pkt[handshakeResponseMAC1Off:], mac1[:])
+	// mac2 stays zero: the responder has no cookie from the initiator.
+
+	initSend, respSend := kdf2(ck, nil)
+	return pkt, sessionKeys{send: respSend, recv: initSend, assigned: assigned}, nil
+}
+
+// cookieReplyPacket creates the cookie reply to the handshake message with
+// the sender index receiverIndex and mac1, from the responder with the static
+// public key server.
+func cookieReplyPacket(receiverIndex uint32, cookie []byte, mac1 [16]byte, server Key) []byte {
+	key := hashOf(labelCookie, server[:])
+	aead, err := chacha20poly1305.NewX(key[:])
+	if err != nil {
+		panic(err) // the key size is fixed
+	}
+	pkt := make([]byte, 32, cookieReplyLen)
+	binary.LittleEndian.PutUint32(pkt[0:], typeCookieReply)
+	binary.LittleEndian.PutUint32(pkt[4:], receiverIndex)
+	if _, err := rand.Read(pkt[8:32]); err != nil {
+		panic(err) // crypto/rand does not fail
+	}
+	return aead.Seal(pkt, pkt[8:32], cookie, mac1[:])
+}
