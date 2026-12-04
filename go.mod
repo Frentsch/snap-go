@@ -5,6 +5,7 @@ go 1.25.6
 require (
 	connectrpc.com/connect v1.19.0
 	github.com/golang/mock v1.7.0-rc.1
+	github.com/google/uuid v1.6.0
 	github.com/opentracing/opentracing-go v1.2.0
 	github.com/scionproto/scion v0.0.0
 	github.com/spf13/cobra v1.9.1
@@ -23,7 +24,6 @@ require (
 	github.com/dchest/cmac v1.0.0 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/fatih/color v1.18.0 // indirect
-	github.com/google/uuid v1.6.0 // indirect
 	github.com/gopacket/gopacket v1.3.1 // indirect
 	github.com/grpc-ecosystem/go-grpc-middleware v1.4.0 // indirect
 	github.com/grpc-ecosystem/go-grpc-prometheus v1.2.0 // indirect
