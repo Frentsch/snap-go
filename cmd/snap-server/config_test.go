@@ -1,0 +1,116 @@
+// Copyright 2026 ETH Zurich
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/frentsch/snap-go/snap/gateway"
+	"github.com/frentsch/snap-go/snap/snaptun"
+)
+
+const validConfig = `
+topology = "topology.json"
+
+[tunnel]
+listen = "0.0.0.0:40000"
+address = "192.0.2.1:40000"
+key_file = "tunnel.key"
+
+[gateway]
+address = "10.0.0.5"
+ports = "32000-32099"
+
+[control]
+listen = ":40001"
+url = "https://snap.example.org:40001"
+
+[tokens]
+jwks_url = "https://aa.example.org/jwks.json"
+`
+
+func writeConfig(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "snap.toml")
+	require.NoError(t, os.WriteFile(p, []byte(content), 0o600))
+	return p
+}
+
+func TestLoadConfig(t *testing.T) {
+	c, err := loadConfig(writeConfig(t, validConfig))
+	require.NoError(t, err)
+	assert.Equal(t, "192.0.2.1:40000", c.Tunnel.Address)
+	assert.Equal(t, duration(10*time.Minute), c.Tokens.JWKSRefresh)
+	assert.False(t, c.EndhostAPI.Enabled)
+}
+
+func TestLoadConfigErrors(t *testing.T) {
+	for name, content := range map[string]string{
+		"unknown field":     validConfig + "\nfoo = 1\n",
+		"no token keys":     replace(validConfig, `jwks_url = "https://aa.example.org/jwks.json"`, ""),
+		"wildcard address":  replace(validConfig, `address = "192.0.2.1:40000"`, ""),
+		"bad ports":         replace(validConfig, `"32000-32099"`, `"32099-32000"`),
+		"tls cert only":     replace(validConfig, "[tokens]", "tls_cert = \"c.pem\"\n[tokens]"),
+		"missing topology":  replace(validConfig, `topology = "topology.json"`, ""),
+		"bad jwks interval": replace(validConfig, "[tokens]", "[tokens]\njwks_refresh = \"soon\""),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := loadConfig(writeConfig(t, content))
+			assert.Error(t, err)
+		})
+	}
+}
+
+func replace(s, old, repl string) string {
+	if !strings.Contains(s, old) {
+		panic("not found: " + old)
+	}
+	return strings.Replace(s, old, repl, 1)
+}
+
+func TestParsePorts(t *testing.T) {
+	r, err := parsePorts("32000-32099")
+	require.NoError(t, err)
+	assert.Equal(t, gateway.PortRange{First: 32000, Last: 32099}, r)
+	r, err = parsePorts("40000")
+	require.NoError(t, err)
+	assert.Equal(t, gateway.PortRange{First: 40000, Last: 40000}, r)
+	for _, s := range []string{"0-10", "10-9", "a-b", "70000"} {
+		_, err := parsePorts(s)
+		assert.Error(t, err, s)
+	}
+}
+
+func TestLoadKey(t *testing.T) {
+	id, err := snaptun.NewIdentity()
+	require.NoError(t, err)
+	p := filepath.Join(t.TempDir(), "tunnel.key")
+	require.NoError(t, os.WriteFile(p, []byte(hex.EncodeToString(id.Private[:])+"\n"), 0o600))
+	got, err := loadKey(p)
+	require.NoError(t, err)
+	assert.Equal(t, id, got)
+
+	require.NoError(t, os.WriteFile(p, []byte("abcd"), 0o600))
+	_, err = loadKey(p)
+	assert.Error(t, err)
+}

@@ -29,6 +29,7 @@ import (
 	"github.com/scionproto/scion/pkg/private/xtest/graph"
 	cppb "github.com/scionproto/scion/pkg/proto/control_plane"
 	seg "github.com/scionproto/scion/pkg/segment"
+	snetpath "github.com/scionproto/scion/pkg/snet/path"
 
 	"github.com/frentsch/snap-go/endhost"
 	"github.com/frentsch/snap-go/endhost/endhosttest"
@@ -119,6 +120,7 @@ func TestConnectorUDP(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, paths, 1)
 	assert.Equal(t, uint16(1472), paths[0].Metadata().MTU)
+	assert.IsType(t, snetpath.Empty{}, paths[0].Dataplane())
 
 	_, err = conn.Paths(ctx, ia120, ia112, types.PathReqFlags{})
 	assert.Error(t, err, "foreign source AS")

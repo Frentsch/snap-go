@@ -95,7 +95,9 @@ type ServerConfig struct {
 	// OnPacket receives the SCION packets that clients send. It is called
 	// from the server's receive loop; pkt is only valid during the call.
 	OnPacket func(peer Peer, pkt []byte)
-	// OnRemove is called when a tunnel expires or the server closes.
+	// OnRemove is called when a tunnel expires or the server closes. It is
+	// called exactly once for every address that Assign returned, also if
+	// the handshake fails after Assign. It must not call the server.
 	OnRemove func(peer Peer)
 	// PresharedKey is the WireGuard PSK. The SNAP data plane uses none,
 	// which is the zero key.
@@ -354,8 +356,9 @@ func (s *Server) handleInit(pkt []byte, from netip.AddrPort) {
 		return
 	}
 	t := s.tunnels[from]
+	fresh := t == nil
 	switch {
-	case t == nil:
+	case fresh:
 		assigned := from
 		if s.cfg.Assign != nil {
 			// Assign is called under the lock, so that two handshakes from
@@ -377,18 +380,27 @@ func (s *Server) handleInit(pkt []byte, from netip.AddrPort) {
 		return
 	}
 
+	// A new tunnel that fails here is not stored; release its address.
+	failed := func() {
+		if fresh && s.cfg.Assign != nil && s.cfg.OnRemove != nil {
+			s.cfg.OnRemove(t.peer)
+		}
+	}
 	localIndex, err := s.newIndexLocked(t)
 	if err != nil {
+		failed()
 		return
 	}
 	resp, keys, err := init.respond(localIndex, s.cfg.PresharedKey,
 		encodeAddrPort20(t.peer.Assigned))
 	if err != nil {
 		log.Debug("SNAP tunnel server: creating handshake response", "err", err)
+		failed()
 		return
 	}
 	if _, err := s.conn.WriteToUDPAddrPort(resp, from); err != nil {
 		log.Debug("SNAP tunnel server: sending handshake response", "err", err)
+		failed()
 		return
 	}
 	t.lastTimestamp = init.timestamp

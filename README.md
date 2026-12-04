@@ -20,10 +20,13 @@ Working name; meant for the scionproto-contrib organization.
 | `aa` | `aa.TokenSource`: SNAP tokens from the Anapaya AA in exchange for an API key, renewed before they expire |
 | `snap/snaptun` | The WireGuard-format tunnel: handshake, transport, replay window, sessions. `snaptun.Tunnel` is the client; `snaptun.Server` is the responder of a SNAP data plane (first part of the Go SNAP server) |
 | `snap/server` | The SNAP control plane (server side of `SnapControl`): SNAP token verification with a static Ed25519 key and/or a JWKS URL, and the identity registry, which is the tunnel server's authorizer. Follows the Rust SNAP's `snap-control` |
+| `snap/gateway` | The SNAP data plane gateway: gives each tunnel the SNAP's IP and a port of its own, checks the source address of client packets, and forwards empty, standard and Hummingbird paths into the AS and replies back into the tunnels |
 | `underlay` | `underlay.Select`: picks a SNAP or the UDP underlay from what the endhost API reports |
 | `endhost` | **Interim** SCION endhost API client (`ListUnderlays`, `ListSegments`) and `endhost.Connector`, a `daemon.Connector` that replaces the daemon |
+| `endhost/server` | **Interim** endhost API server for a SNAP's AS: `ListUnderlays` announces the SNAP, `ListSegments` asks the AS's control service |
 | `endhost/endhosttest` | A fake endhost API server for tests |
 | `cmd/scion-snap` | `ping`, `showpaths`, `traceroute` and `address` of the `scion` tool, with `--endhost-api`, `--underlay` and `--aa` |
+| `cmd/snap-server` | A SNAP: tunnel server, gateway, control plane and optionally the interim endhost API, configured by a TOML file |
 | `gen/` | Generated protobuf and ConnectRPC code |
 
 ## Use in an application

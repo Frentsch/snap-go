@@ -119,7 +119,18 @@ func NewControlHandler(cfg ControlConfig,
 	}
 	svc := &controlService{cfg: cfg, now: time.Now}
 	path, h := snapv1connect.NewSnapControlHandler(svc, opts...)
-	return path, &authHandler{next: h, verifier: cfg.Verifier, log: cfg.Logger}, nil
+	return path, RequireToken(h, cfg.Verifier, cfg.Logger), nil
+}
+
+// RequireToken wraps a handler so that it only serves requests with a valid
+// SNAP token as bearer token, and answers others with HTTP 401, as the
+// control plane does. The handler finds the claims with ClaimsFromContext. A
+// nil logger discards.
+func RequireToken(next http.Handler, v *Verifier, log *slog.Logger) http.Handler {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	return &authHandler{next: next, verifier: v, log: log}
 }
 
 type authHandler struct {

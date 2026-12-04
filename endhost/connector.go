@@ -218,6 +218,8 @@ func (c *connector) Paths(
 				MTU:    c.mtu,
 				Expiry: time.Now().Add(rawpath.MaxTTL),
 			},
+			// As the daemon returns it (pkg/daemon convertPath).
+			DataplanePath: path.Empty{},
 		}}, nil
 	}
 

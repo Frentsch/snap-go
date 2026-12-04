@@ -1,0 +1,306 @@
+// Copyright 2026 ETH Zurich
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Command snap-server runs a SNAP in a SCION AS: the tunnel server, the
+// gateway into the AS, the SNAP control plane and, optionally, an interim
+// endhost API that announces the SNAP and serves path segments.
+//
+//	snap-server --config snap.toml
+//	snap-server keygen > tunnel.key
+//
+// See config.go for the configuration file.
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/scionproto/scion/pkg/log"
+	"github.com/scionproto/scion/private/topology"
+
+	endhostserver "github.com/frentsch/snap-go/endhost/server"
+	"github.com/frentsch/snap-go/snap/gateway"
+	"github.com/frentsch/snap-go/snap/server"
+	"github.com/frentsch/snap-go/snap/snaptun"
+)
+
+// registryCleanup is how often expired identity registrations are removed.
+const registryCleanup = 10 * time.Second
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "keygen" {
+		if err := keygen(); err != nil {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	cfgPath := flag.String("config", "", "configuration file (TOML)")
+	flag.Parse()
+	if *cfgPath == "" {
+		fmt.Fprintln(os.Stderr, "usage: snap-server --config <file> | snap-server keygen")
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, *cfgPath); err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
+	}
+}
+
+// keygen prints a new tunnel private key and, on stderr, its public key.
+func keygen() error {
+	id, err := snaptun.NewIdentity()
+	if err != nil {
+		return err
+	}
+	fmt.Println(hex.EncodeToString(id.Private[:]))
+	fmt.Fprintln(os.Stderr, "public key:", hex.EncodeToString(id.Public[:]))
+	return nil
+}
+
+func run(ctx context.Context, cfgPath string) error {
+	cfg, err := loadConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	logger, err := setupLogging(cfg.LogLevel)
+	if err != nil {
+		return err
+	}
+	topo, err := topology.RWTopologyFromJSONFile(cfg.Topology)
+	if err != nil {
+		return fmt.Errorf("loading topology: %w", err)
+	}
+	id, err := loadKey(cfg.Tunnel.KeyFile)
+	if err != nil {
+		return err
+	}
+	verifier, jwks, err := newVerifier(cfg, logger)
+	if err != nil {
+		return err
+	}
+	if jwks != nil {
+		defer jwks.Close()
+	}
+
+	// Gateway and tunnel server.
+	gw, err := newGateway(cfg, topo, logger)
+	if err != nil {
+		return err
+	}
+	defer gw.Close()
+	registry := server.NewRegistry()
+	go registry.RemoveExpiredEvery(ctx, registryCleanup)
+	tunAddr, err := net.ResolveUDPAddr("udp", cfg.Tunnel.Listen)
+	if err != nil {
+		return fmt.Errorf("tunnel.listen: %w", err)
+	}
+	conn, err := net.ListenUDP("udp", tunAddr)
+	if err != nil {
+		return err
+	}
+	tun, err := snaptun.NewServer(conn, snaptun.ServerConfig{
+		Identity:   id,
+		Authorizer: registry,
+		Assign:     gw.Assign,
+		OnPacket:   gw.HandlePacket,
+		OnRemove:   gw.Remove,
+	})
+	if err != nil {
+		_ = conn.Close()
+		return err
+	}
+	defer tun.Close()
+	gw.SetWriter(tun)
+
+	// Control plane and endhost API.
+	mux := http.NewServeMux()
+	path, h, err := server.NewControlHandler(server.ControlConfig{
+		Verifier: verifier,
+		Registry: registry,
+		DataPlane: server.StaticDataPlane{
+			Address:   netip.MustParseAddrPort(cfg.Tunnel.Address),
+			StaticKey: id.Public,
+		},
+		Logger: logger,
+	})
+	if err != nil {
+		return err
+	}
+	mux.Handle(path, h)
+	if cfg.EndhostAPI.Enabled {
+		closeLookup, err := addEndhostAPI(mux, cfg, topo, verifier, logger)
+		if err != nil {
+			return err
+		}
+		defer closeLookup()
+	}
+	httpServer := &http.Server{
+		Addr:              cfg.Control.Listen,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		// The Rust SNAP times out control plane requests after 30 s.
+		WriteTimeout: 30 * time.Second,
+	}
+	errc := make(chan error, 1)
+	go func() {
+		if cfg.Control.TLSCert != "" {
+			errc <- httpServer.ListenAndServeTLS(cfg.Control.TLSCert, cfg.Control.TLSKey)
+		} else {
+			errc <- httpServer.ListenAndServe()
+		}
+	}()
+
+	logger.Info("SNAP running", "ia", topo.IA, "tunnel", tun.LocalAddr(),
+		"public_key", hex.EncodeToString(id.Public[:]), "control", cfg.Control.URL,
+		"gateway", cfg.Gateway.Address, "ports", cfg.Gateway.Ports,
+		"endhost_api", cfg.EndhostAPI.Enabled)
+	select {
+	case <-ctx.Done():
+	case err := <-errc:
+		return fmt.Errorf("control plane server: %w", err)
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = httpServer.Shutdown(shutdownCtx)
+	c := gw.Counters()
+	logger.Info("SNAP stopped", "from_clients", c.FromClients.Load(),
+		"to_clients", c.ToClients.Load(), "dropped_policy", c.DroppedPolicy.Load(),
+		"dropped_no_route", c.DroppedNoRoute.Load(), "dropped_send", c.DroppedSend.Load())
+	return nil
+}
+
+func setupLogging(level string) (*slog.Logger, error) {
+	if level == "" {
+		level = "info"
+	}
+	var l slog.Level
+	if err := l.UnmarshalText([]byte(level)); err != nil {
+		return nil, fmt.Errorf("log_level: %w", err)
+	}
+	// The tunnel server logs through scionproto's log package.
+	if err := log.Setup(log.Config{Console: log.ConsoleConfig{Level: level}}); err != nil {
+		return nil, err
+	}
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: l})), nil
+}
+
+func newVerifier(cfg *config, logger *slog.Logger) (*server.Verifier, *server.JWKSStore,
+	error) {
+
+	var vc server.VerifierConfig
+	if cfg.Tokens.PublicKeyFile != "" {
+		b, err := os.ReadFile(cfg.Tokens.PublicKeyFile)
+		if err != nil {
+			return nil, nil, err
+		}
+		key, err := server.ParsePublicKeyPEM(b)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", cfg.Tokens.PublicKeyFile, err)
+		}
+		vc.StaticKey = ed25519.PublicKey(key)
+	}
+	if cfg.Tokens.JWKSURL != "" {
+		store, err := server.NewJWKSStore(cfg.Tokens.JWKSURL,
+			time.Duration(cfg.Tokens.JWKSRefresh), server.WithJWKSLogger(logger))
+		if err != nil {
+			return nil, nil, err
+		}
+		vc.JWKS = store
+	}
+	v, err := server.NewVerifier(vc)
+	if err != nil {
+		if vc.JWKS != nil {
+			_ = vc.JWKS.Close()
+		}
+		return nil, nil, err
+	}
+	return v, vc.JWKS, nil
+}
+
+func newGateway(cfg *config, topo *topology.RWTopology, logger *slog.Logger) (*gateway.Gateway,
+	error) {
+
+	ip, err := netip.ParseAddr(cfg.Gateway.Address)
+	if err != nil {
+		return nil, fmt.Errorf("gateway.address: %w", err)
+	}
+	ports, err := parsePorts(cfg.Gateway.Ports)
+	if err != nil {
+		return nil, err
+	}
+	ifs := map[uint16]netip.AddrPort{}
+	for ifID, info := range topo.IFInfoMap {
+		ifs[uint16(ifID)] = info.InternalAddr
+	}
+	return gateway.New(gateway.Config{
+		IA:    topo.IA,
+		IP:    ip,
+		Ports: ports,
+		DispatchedPorts: gateway.PortRange{
+			First: topo.DispatchedPortStart, Last: topo.DispatchedPortEnd,
+		},
+		Interfaces: ifs,
+		Logger:     logger,
+	})
+}
+
+func addEndhostAPI(mux *http.ServeMux, cfg *config, topo *topology.RWTopology,
+	verifier *server.Verifier, logger *slog.Logger) (func(), error) {
+
+	cs := cfg.EndhostAPI.ControlService
+	if cs == "" {
+		for _, a := range topo.CS {
+			cs = a.SCIONAddress.String()
+			break
+		}
+	}
+	if cs == "" {
+		return nil, errors.New("no control service in the topology; " +
+			"set endhost_api.control_service")
+	}
+	lookup, err := endhostserver.NewGRPCLookup(cs)
+	if err != nil {
+		return nil, err
+	}
+	handlers, err := endhostserver.Handlers(endhostserver.Config{
+		IA:             topo.IA,
+		Core:           topo.IsCore,
+		SnapControlURL: cfg.Control.URL,
+		Lookup:         lookup,
+		Logger:         logger,
+	})
+	if err != nil {
+		_ = lookup.Close()
+		return nil, err
+	}
+	for p, h := range handlers {
+		mux.Handle(p, server.RequireToken(h, verifier, logger))
+	}
+	return func() { _ = lookup.Close() }, nil
+}
