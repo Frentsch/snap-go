@@ -32,6 +32,8 @@ package snap
 
 import (
 	"context"
+	"math"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -205,16 +207,60 @@ type Config struct {
 	Timers snaptun.Timers
 }
 
-// Dialer opens SNAP tunnels to one SNAP. All tunnels share one identity,
-// which the dialer registers once. Dialer implements snet.UnderlayDialer.
+// RenewingTokenSource is a token source whose token is replaced over time,
+// for example aa.TokenSource.
+type RenewingTokenSource interface {
+	endhost.TokenSource
+	// Renewed returns a channel that is closed when the token is next
+	// replaced by a renewed one.
+	Renewed() <-chan struct{}
+}
+
+// Identity registration retries. The values are those of the Rust SNAP
+// client (snap-tun SnapTunEndpoint).
+const (
+	registrationMinDelay = 1 * time.Second
+	registrationMaxDelay = 20 * time.Second
+	registrationFactor   = 1.2
+	registrationJitter   = 100 * time.Millisecond
+	// registrationMaxAttempts is the number of attempts after a token
+	// renewal. The first registration uses half of them.
+	registrationMaxAttempts = 10
+	// registrationTimeout bounds each attempt, like the request timeout of
+	// the Rust client.
+	registrationTimeout = 30 * time.Second
+)
+
+// registrationBackoff returns the delay before the given retry: the minimum
+// delay times the factor to the power of attempt, at most the maximum delay,
+// plus a random jitter of at most min(jitter, delay).
+func registrationBackoff(attempt int) time.Duration {
+	delay := min(
+		float64(registrationMinDelay)*math.Pow(registrationFactor, float64(attempt)),
+		float64(registrationMaxDelay),
+	)
+	jitter := min(float64(registrationJitter), delay) * rand.Float64()
+	return time.Duration(delay + jitter)
+}
+
+// Dialer opens SNAP tunnels to one SNAP. All tunnels share one identity.
+// The dialer registers the identity with the SNAP and, if the token source
+// is a RenewingTokenSource, registers it again after every token renewal:
+// the registration expires with the token that it was made with. Dialer
+// implements snet.UnderlayDialer.
 type Dialer struct {
-	dataPlane DataPlane
-	identity  snaptun.Identity
-	timers    snaptun.Timers
+	dataPlane  DataPlane
+	identity   snaptun.Identity
+	timers     snaptun.Timers
+	tunControl *ControlClient
+
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // NewDialer gets the data plane details from the SNAP control plane and
-// registers the tunnel identity.
+// registers the tunnel identity. Close the dialer to stop registering the
+// identity again after token renewals.
 func NewDialer(ctx context.Context, cfg Config) (*Dialer, error) {
 	opts := []ControlOption{}
 	if cfg.HTTPClient != nil {
@@ -245,11 +291,100 @@ func NewDialer(ctx context.Context, cfg Config) (*Dialer, error) {
 			return nil, err
 		}
 	}
-	if _, err := tunControl.RegisterIdentity(ctx, id.Public); err != nil {
+	d := &Dialer{
+		dataPlane:  dp,
+		identity:   id,
+		timers:     cfg.Timers,
+		tunControl: tunControl,
+		done:       make(chan struct{}),
+	}
+	// Take the renewal channel before the first registration, so that a
+	// renewal in between is not missed.
+	rts, renewing := cfg.TokenSource.(RenewingTokenSource)
+	var renewed <-chan struct{}
+	if renewing {
+		renewed = rts.Renewed()
+	}
+	if err := d.register(ctx, registrationMaxAttempts/2); err != nil {
 		return nil, err
 	}
 	log.Debug("SNAP identity registered", "data_plane", dp.Address)
-	return &Dialer{dataPlane: dp, identity: id, timers: cfg.Timers}, nil
+
+	loopCtx, cancel := context.WithCancel(context.Background())
+	d.cancel = cancel
+	if !renewing {
+		close(d.done)
+		return d, nil
+	}
+	go func() {
+		defer log.HandlePanic()
+		defer close(d.done)
+		d.registrationLoop(loopCtx, rts, renewed)
+	}()
+	return d, nil
+}
+
+// Close stops registering the identity again after token renewals. Tunnels
+// that the dialer opened stay open.
+func (d *Dialer) Close() error {
+	if d.cancel != nil {
+		d.cancel()
+	}
+	<-d.done
+	return nil
+}
+
+// register registers the identity, with up to maxAttempts attempts and
+// exponential backoff between them.
+func (d *Dialer) register(ctx context.Context, maxAttempts int) error {
+	for attempt := 0; ; {
+		actx, cancel := context.WithTimeout(ctx, registrationTimeout)
+		_, err := d.tunControl.RegisterIdentity(actx, d.identity.Public)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if attempt == maxAttempts-1 || ctx.Err() != nil {
+			return err
+		}
+		attempt++
+		delay := registrationBackoff(attempt)
+		log.Debug("SNAP identity registration failed, retrying", "err", err,
+			"attempt", attempt, "retry", delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+	}
+}
+
+// registrationLoop registers the identity again after each token renewal.
+func (d *Dialer) registrationLoop(
+	ctx context.Context,
+	ts RenewingTokenSource,
+	renewed <-chan struct{},
+) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-renewed:
+		}
+		renewed = ts.Renewed()
+		if err := d.register(ctx, registrationMaxAttempts); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Error("Registering SNAP identity after token renewal failed",
+				"data_plane", d.dataPlane.Address, "err", err)
+			continue
+		}
+		log.Debug("SNAP identity registered again after token renewal",
+			"data_plane", d.dataPlane.Address)
+	}
 }
 
 // DataPlane returns the data plane of the SNAP.

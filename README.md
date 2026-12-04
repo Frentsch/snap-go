@@ -16,22 +16,51 @@ Working name; meant for the scionproto-contrib organization.
 
 | Package | Contents |
 | --- | --- |
-| `snap` | `snap.Dialer`: an `snet.UnderlayDialer` that opens SCION sockets through a SNAP tunnel; the SNAP control client (`GetSnapDataPlaneAddress`, `RegisterSnapTunIdentity`) |
+| `snap` | `snap.Dialer`: an `snet.UnderlayDialer` that opens SCION sockets through a SNAP tunnel and keeps the tunnel identity registered; the SNAP control client (`GetSnapDataPlaneAddress`, `RegisterSnapTunIdentity`) |
+| `aa` | `aa.TokenSource`: SNAP tokens from the Anapaya AA in exchange for an API key, renewed before they expire |
 | `snap/snaptun` | The WireGuard-format tunnel: handshake, transport, replay window, sessions |
 | `underlay` | `underlay.Select`: picks a SNAP or the UDP underlay from what the endhost API reports |
 | `endhost` | **Interim** SCION endhost API client (`ListUnderlays`, `ListSegments`) and `endhost.Connector`, a `daemon.Connector` that replaces the daemon |
 | `endhost/endhosttest` | A fake endhost API server for tests |
-| `cmd/scion-snap` | `ping`, `showpaths`, `traceroute` and `address` of the `scion` tool, with `--endhost-api` and `--underlay` |
+| `cmd/scion-snap` | `ping`, `showpaths`, `traceroute` and `address` of the `scion` tool, with `--endhost-api`, `--underlay` and `--aa` |
 | `gen/` | Generated protobuf and ConnectRPC code |
 
 ## Use in an application
 
 ```go
-client, err := endhost.NewClient(apiURL, endhost.WithTokenSource(endhost.StaticToken(token)))
+aaClient, err := aa.NewClient(aaURL)
+tokens, err := aa.NewTokenSource(ctx, aaClient, apiKey) // or endhost.StaticToken(token)
+defer tokens.Close()
+client, err := endhost.NewClient(apiURL, endhost.WithTokenSource(tokens))
 conn, err := endhost.NewConnector(ctx, client)          // paths, instead of the daemon
-dialer, err := underlay.Select(ctx, conn, underlay.Auto, endhost.StaticToken(token))
+dialer, err := underlay.Select(ctx, conn, underlay.Auto, tokens)
 network := &snet.SCIONNetwork{Topology: topo, Underlay: dialer} // nil dialer: UDP
 ```
+
+## Tokens and the tunnel identity
+
+The API key is the long-lived credential of a host. The AA exchanges it for
+short-lived SNAP tokens (JWTs; 3600 s by default). The host sends the token
+with every request to the endhost API and the SNAP control plane.
+
+`snap.Dialer` registers the static public key of its tunnel identity with the
+SNAP control plane. The registration expires with the token it was made with,
+and the data plane checks it for every packet, so a tunnel stops carrying
+packets when the token expires unless the identity is registered again with a
+new token.
+
+`aa.TokenSource` renews the token 60 s before it expires, retries every 5 s
+on failure, and ignores tokens that live less than 10 s. With a token source
+that renews (`snap.RenewingTokenSource`), the dialer registers the identity
+again after every renewal, with up to 10 attempts and exponential backoff
+(1 s, factor 1.2, at most 20 s, jitter 0.1 s); the first registration uses 5
+attempts. A fixed token (`endhost.StaticToken`) is never renewed, so tunnels
+stop working when it expires. The values are those of the Rust client in
+scion-sdk. Close the dialer to stop the registrations.
+
+`scion-snap` reads the API key from `SCION_AA_API_KEY` and the AA URL from
+`--aa` or `SCION_AA_URL`, as an alternative to a fixed token in
+`SCION_ENDHOST_TOKEN`.
 
 ## The interim endhost API client
 
@@ -73,7 +102,8 @@ go run github.com/bufbuild/buf/cmd/buf@v1.53.0 lint
 go run github.com/bufbuild/buf/cmd/buf@v1.53.0 generate
 ```
 
-`proto/anapaya/snap/v1` is the SNAP control API of Anapaya's
+`proto/anapaya/snap/v1` is the SNAP control API and `proto/anapaya/aa/v1` the
+AA authentication API of Anapaya's
 [scion-sdk](https://github.com/Anapaya/scion-sdk). `third_party/scion` holds
 unmodified copies of the scionproto definitions that the endhost API imports;
 they only resolve imports, and their Go code comes from scionproto.

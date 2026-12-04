@@ -19,8 +19,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/stretchr/testify/assert"
@@ -41,6 +43,13 @@ type fakeControl struct {
 
 	mu         sync.Mutex
 	registered [][]byte
+	// tokens are the bearer tokens of the successful registrations.
+	tokens []string
+	// attempts counts the registration requests.
+	attempts int
+	// failRegister is the number of registration requests that fail with
+	// CodeUnavailable before requests succeed again.
+	failRegister int
 }
 
 func (f *fakeControl) start(t *testing.T) *httptest.Server {
@@ -80,8 +89,14 @@ func (f *fakeControl) RegisterSnapTunIdentity(
 		return nil, err
 	}
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.attempts++
+	if f.failRegister > 0 {
+		f.failRegister--
+		return nil, connect.NewError(connect.CodeUnavailable, nil)
+	}
 	f.registered = append(f.registered, req.Msg.GetInitiatorStaticX25519())
-	f.mu.Unlock()
+	f.tokens = append(f.tokens, strings.TrimPrefix(req.Header().Get("Authorization"), "Bearer "))
 	return connect.NewResponse(&pb.RegisterSnapTunIdentityResponse{
 		PskShare: make([]byte, 32),
 	}), nil
@@ -166,4 +181,132 @@ func TestNewDialerRegistersIdentity(t *testing.T) {
 	defer f.mu.Unlock()
 	require.Len(t, f.registered, 1)
 	assert.Len(t, f.registered[0], 32)
+}
+
+func TestNewDialerRetriesRegistration(t *testing.T) {
+	f := &fakeControl{address: "192.0.2.1:4433", key: key(1), failRegister: 2}
+	srv := f.start(t)
+	d, err := snap.NewDialer(context.Background(), snap.Config{ControlURL: srv.URL})
+	require.NoError(t, err)
+	defer d.Close()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	assert.Equal(t, 3, f.attempts)
+	assert.Len(t, f.registered, 1)
+}
+
+func TestNewDialerRegistrationFailure(t *testing.T) {
+	f := &fakeControl{address: "192.0.2.1:4433", key: key(1), failRegister: 1000}
+	srv := f.start(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	_, err := snap.NewDialer(ctx, snap.Config{ControlURL: srv.URL})
+	require.Error(t, err)
+	assert.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	assert.Equal(t, 2, f.attempts, "one retry after 1.2 s, then the context ends")
+}
+
+// renewingToken is a token source whose token the test replaces.
+type renewingToken struct {
+	mu      sync.Mutex
+	token   string
+	renewed chan struct{}
+}
+
+func newRenewingToken(token string) *renewingToken {
+	return &renewingToken{token: token, renewed: make(chan struct{})}
+}
+
+func (r *renewingToken) Token(context.Context) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.token, nil
+}
+
+func (r *renewingToken) Renewed() <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.renewed
+}
+
+func (r *renewingToken) renew(token string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.token = token
+	close(r.renewed)
+	r.renewed = make(chan struct{})
+}
+
+func TestDialerRegistersAgainAfterRenewal(t *testing.T) {
+	f := &fakeControl{address: "192.0.2.1:4433", key: key(1)}
+	srv := f.start(t)
+	ts := newRenewingToken("t1")
+	d, err := snap.NewDialer(context.Background(), snap.Config{
+		ControlURL:  srv.URL,
+		TokenSource: ts,
+	})
+	require.NoError(t, err)
+
+	registrations := func() []string {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return append([]string(nil), f.tokens...)
+	}
+	assert.Equal(t, []string{"t1"}, registrations())
+
+	ts.renew("t2")
+	require.Eventually(t, func() bool { return len(registrations()) == 2 },
+		2*time.Second, 10*time.Millisecond)
+	ts.renew("t3")
+	require.Eventually(t, func() bool { return len(registrations()) == 3 },
+		2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, []string{"t1", "t2", "t3"}, registrations())
+	f.mu.Lock()
+	assert.Equal(t, f.registered[0], f.registered[2], "the identity stays the same")
+	f.mu.Unlock()
+
+	require.NoError(t, d.Close())
+	ts.renew("t4")
+	time.Sleep(100 * time.Millisecond)
+	assert.Len(t, registrations(), 3, "no registration after Close")
+}
+
+func TestDialerRetriesRegistrationAfterRenewal(t *testing.T) {
+	f := &fakeControl{address: "192.0.2.1:4433", key: key(1)}
+	srv := f.start(t)
+	ts := newRenewingToken("t1")
+	d, err := snap.NewDialer(context.Background(), snap.Config{
+		ControlURL:  srv.URL,
+		TokenSource: ts,
+	})
+	require.NoError(t, err)
+	defer d.Close()
+
+	f.mu.Lock()
+	f.failRegister = 1
+	f.mu.Unlock()
+	ts.renew("t2")
+	require.Eventually(t, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(f.tokens) == 2
+	}, 3*time.Second, 10*time.Millisecond)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	assert.Equal(t, 3, f.attempts)
+	assert.Equal(t, "t2", f.tokens[1])
+}
+
+func TestDialerCloseWithStaticToken(t *testing.T) {
+	f := &fakeControl{address: "192.0.2.1:4433", key: key(1)}
+	srv := f.start(t)
+	d, err := snap.NewDialer(context.Background(), snap.Config{
+		ControlURL:  srv.URL,
+		TokenSource: endhost.StaticToken("tok"),
+	})
+	require.NoError(t, err)
+	require.NoError(t, d.Close())
+	require.NoError(t, d.Close(), "Close is idempotent")
 }

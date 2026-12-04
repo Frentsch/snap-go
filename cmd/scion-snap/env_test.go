@@ -74,9 +74,15 @@ func TestEnvironmentEndhostAPI(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t, tc.flags, tc.env)
 			assert.Equal(t, tc.api, e.EndhostAPI())
-			token, err := e.TokenSource().Token(context.Background())
+			ts, err := e.newTokenSource(context.Background())
 			require.NoError(t, err)
-			assert.Equal(t, tc.token, token)
+			if tc.token == "" {
+				assert.Nil(t, ts)
+			} else {
+				token, err := ts.Token(context.Background())
+				require.NoError(t, err)
+				assert.Equal(t, tc.token, token)
+			}
 			if tc.api != "" {
 				assert.NoError(t, e.Validate())
 			}
@@ -143,4 +149,47 @@ func TestEnvironmentConnectEndhostAPI(t *testing.T) {
 		_, err := e.Connect(context.Background())
 		assert.Error(t, err)
 	})
+}
+
+func TestEnvironmentAAValidation(t *testing.T) {
+	api := []string{"--endhost-api", "https://api.example.org"}
+	testCases := map[string]struct {
+		flags []string
+		env   map[string]string
+		want  string
+	}{
+		"API key and AA flag": {
+			flags: append([]string{"--aa", "https://aa.example.org"}, api...),
+			env:   map[string]string{apiKeyEnv: "aakey_x"},
+		},
+		"API key and AA environment": {
+			flags: api,
+			env:   map[string]string{apiKeyEnv: "aakey_x", aaURLEnv: "https://aa.example.org"},
+		},
+		"token and API key": {
+			flags: append([]string{"--aa", "https://aa.example.org"}, api...),
+			env:   map[string]string{apiKeyEnv: "aakey_x", endhostTokenEnv: "tok"},
+			want:  "not both",
+		},
+		"API key without AA": {
+			flags: api,
+			env:   map[string]string{apiKeyEnv: "aakey_x"},
+			want:  "requires --aa",
+		},
+		"AA without API key": {
+			flags: append([]string{"--aa", "https://aa.example.org"}, api...),
+			want:  "requires the API key",
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, tc.flags, tc.env)
+			err := e.Validate()
+			if tc.want == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, tc.want)
+			}
+		})
+	}
 }
