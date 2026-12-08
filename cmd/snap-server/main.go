@@ -114,6 +114,13 @@ func run(ctx context.Context, cfgPath string) error {
 		return err
 	}
 	defer gw.Close()
+	if cfg.Gateway.AnswerSCMP == nil || *cfg.Gateway.AnswerSCMP {
+		if err := gw.ListenEndhost(); err != nil {
+			return fmt.Errorf("answering SCMP requests at %s port %d (turn off with "+
+				"gateway.answer_scmp = false if another program answers them): %w",
+				cfg.Gateway.Address, gateway.EndhostPort, err)
+		}
+	}
 	registry := server.NewRegistry()
 	go registry.RemoveExpiredEvery(ctx, registryCleanup)
 	tunAddr, err := net.ResolveUDPAddr("udp", cfg.Tunnel.Listen)

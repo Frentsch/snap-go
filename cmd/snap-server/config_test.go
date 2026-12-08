@@ -62,6 +62,13 @@ func TestLoadConfig(t *testing.T) {
 	assert.Equal(t, "192.0.2.1:40000", c.Tunnel.Address)
 	assert.Equal(t, duration(10*time.Minute), c.Tokens.JWKSRefresh)
 	assert.False(t, c.EndhostAPI.Enabled)
+	assert.Nil(t, c.Gateway.AnswerSCMP, "on by default")
+
+	c, err = loadConfig(writeConfig(t,
+		replace(validConfig, "[control]", "answer_scmp = false\n[control]")))
+	require.NoError(t, err)
+	require.NotNil(t, c.Gateway.AnswerSCMP)
+	assert.False(t, *c.Gateway.AnswerSCMP)
 }
 
 func TestLoadConfigErrors(t *testing.T) {

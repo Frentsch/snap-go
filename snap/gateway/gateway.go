@@ -32,6 +32,9 @@
 // The ports must be in the AS's dispatched port range (topology.json
 // "dispatched_ports"), because routers deliver to other ports at the end
 // host port 30041 instead.
+//
+// With ListenEndhost, the gateway also answers SCMP echo and traceroute
+// requests to its address, which routers deliver to port 30041.
 package gateway
 
 import (
@@ -100,7 +103,10 @@ type Gateway struct {
 	mu      sync.Mutex
 	next    uint16 // the next port to try
 	tunnels map[uint16]*tunnel
-	closed  bool
+	endhost *net.UDPConn // see ListenEndhost
+	// endhostPort is EndhostPort; tests change it.
+	endhostPort uint16
+	closed      bool
 
 	counters Counters
 }
@@ -110,6 +116,10 @@ type Counters struct {
 	FromClients, ToClients        atomic.Uint64
 	DroppedPolicy, DroppedNoRoute atomic.Uint64
 	DroppedSend                   atomic.Uint64
+	// SCMPReplies counts the replies to SCMP echo and traceroute requests
+	// to the gateway's address, DroppedEndhost the other packets at the
+	// endhost port (see ListenEndhost).
+	SCMPReplies, DroppedEndhost atomic.Uint64
 }
 
 type tunnel struct {
@@ -137,10 +147,11 @@ func New(cfg Config) (*Gateway, error) {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	return &Gateway{
-		cfg:     cfg,
-		log:     cfg.Logger,
-		next:    cfg.Ports.First,
-		tunnels: map[uint16]*tunnel{},
+		cfg:         cfg,
+		log:         cfg.Logger,
+		next:        cfg.Ports.First,
+		tunnels:     map[uint16]*tunnel{},
+		endhostPort: EndhostPort,
 	}, nil
 }
 
@@ -203,11 +214,14 @@ func (g *Gateway) Remove(peer snaptun.Peer) {
 	_ = t.conn.Close()
 }
 
-// Close closes all tunnel sockets.
+// Close closes all tunnel sockets and the endhost socket.
 func (g *Gateway) Close() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.closed = true
+	if g.endhost != nil {
+		_ = g.endhost.Close()
+	}
 	for port, t := range g.tunnels {
 		_ = t.conn.Close()
 		delete(g.tunnels, port)

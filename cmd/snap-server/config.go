@@ -57,6 +57,10 @@ type config struct {
 		// Ports is the range of ports for the tunnels, "first-last". It must
 		// be in the AS's dispatched ports.
 		Ports string `toml:"ports"`
+		// AnswerSCMP answers SCMP echo and traceroute requests to Address,
+		// which routers deliver to port 30041. The default is true. Turn it
+		// off if another program, such as a dispatcher, answers them there.
+		AnswerSCMP *bool `toml:"answer_scmp"`
 	} `toml:"gateway"`
 
 	Control struct {
