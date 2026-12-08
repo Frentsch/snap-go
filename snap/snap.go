@@ -205,6 +205,10 @@ type Config struct {
 	Identity *snaptun.Identity
 	// Timers configures the tunnels; zero fields take the defaults.
 	Timers snaptun.Timers
+	// LinkMTU is the MTU of the link to the data plane. The tunnels carry
+	// SCION packets of up to LinkMTU - snaptun.Overhead bytes. Zero means
+	// snaptun.DefaultLinkMTU.
+	LinkMTU uint16
 }
 
 // RenewingTokenSource is a token source whose token is replaced over time,
@@ -252,6 +256,7 @@ type Dialer struct {
 	dataPlane  DataPlane
 	identity   snaptun.Identity
 	timers     snaptun.Timers
+	linkMTU    uint16
 	tunControl *ControlClient
 
 	cancel context.CancelFunc
@@ -295,6 +300,7 @@ func NewDialer(ctx context.Context, cfg Config) (*Dialer, error) {
 		dataPlane:  dp,
 		identity:   id,
 		timers:     cfg.Timers,
+		linkMTU:    cfg.LinkMTU,
 		tunControl: tunControl,
 		done:       make(chan struct{}),
 	}
@@ -392,6 +398,11 @@ func (d *Dialer) DataPlane() DataPlane {
 	return d.dataPlane
 }
 
+// MTU returns the largest SCION packet that the dialer's tunnels carry.
+func (d *Dialer) MTU() uint16 {
+	return snaptun.MTU(d.linkMTU)
+}
+
 // DialTunnel opens a tunnel from a new UDP socket on local. local may be nil
 // or have an unspecified IP or a zero port.
 func (d *Dialer) DialTunnel(ctx context.Context, local *net.UDPAddr) (*snaptun.Tunnel, error) {
@@ -411,6 +422,7 @@ func (d *Dialer) DialTunnel(ctx context.Context, local *net.UDPAddr) (*snaptun.T
 		ServerKey: d.dataPlane.ServerKey,
 		DataPlane: d.dataPlane.Address,
 		Timers:    d.timers,
+		LinkMTU:   d.linkMTU,
 	})
 	if err != nil {
 		_ = conn.Close()

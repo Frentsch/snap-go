@@ -110,10 +110,10 @@ On other errors, showpaths will exit with code 2.
 
 			sd, err := envFlags.Connect(ctx)
 			if err != nil {
-				return serrors.Wrap("getting daemon connector", err)
+				return serrors.Wrap("connecting to the daemon or the endhost API", err)
 			}
 			flags.cfg.Connector = sd
-			flags.cfg.Underlay, err = envFlags.Underlay(ctx, sd)
+			flags.cfg.Underlay, flags.cfg.Connector, err = envFlags.Underlay(ctx, sd)
 			if err != nil {
 				return serrors.Wrap("setting up the underlay", err)
 			}

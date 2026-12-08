@@ -21,7 +21,7 @@ Working name; meant for the scionproto-contrib organization.
 | `snap/snaptun` | The WireGuard-format tunnel: handshake, transport, replay window, sessions. `snaptun.Tunnel` is the client; `snaptun.Server` is the responder of a SNAP data plane (first part of the Go SNAP server) |
 | `snap/server` | The SNAP control plane (server side of `SnapControl`): SNAP token verification with a static Ed25519 key and/or a JWKS URL, and the identity registry, which is the tunnel server's authorizer. Follows the Rust SNAP's `snap-control` |
 | `snap/gateway` | The SNAP data plane gateway: gives each tunnel the SNAP's IP and a port of its own, checks the source address of client packets, and forwards empty, standard and Hummingbird paths into the AS and replies back into the tunnels; answers SCMP echo and traceroute requests to its own address |
-| `underlay` | `underlay.Select`: picks a SNAP or the UDP underlay from what the endhost API reports |
+| `underlay` | `underlay.Select`: picks a SNAP or the UDP underlay from what the endhost API reports; with a SNAP, wraps the connector so that its paths lead to the SNAP and fit through the tunnel |
 | `endhost` | **Interim** SCION endhost API client (`ListUnderlays`, `ListSegments`) and `endhost.Connector`, a `daemon.Connector` that replaces the daemon |
 | `endhost/server` | **Interim** endhost API server for a SNAP's AS: `ListUnderlays` announces the SNAP, `ListSegments` asks the AS's control service |
 | `endhost/endhosttest` | A fake endhost API server for tests |
@@ -37,9 +37,23 @@ tokens, err := aa.NewTokenSource(ctx, aaClient, apiKey) // or endhost.StaticToke
 defer tokens.Close()
 client, err := endhost.NewClient(apiURL, endhost.WithTokenSource(tokens))
 conn, err := endhost.NewConnector(ctx, client)          // paths, instead of the daemon
-dialer, err := underlay.Select(ctx, conn, underlay.Auto, tokens)
+dialer, conn, err := underlay.Select(ctx, conn, underlay.Auto, tokens, 0) // 0: 1500-byte link
 network := &snet.SCIONNetwork{Topology: topo, Underlay: dialer} // nil dialer: UDP
+// Take the paths from the returned conn.
 ```
+
+## MTU
+
+The tunnel adds 60 bytes to every SCION packet: outer IPv4 (20) and UDP (8)
+headers, the data message header (16) and the Poly1305 tag (16). On a
+1500-byte link to the SNAP, it carries SCION packets of up to 1440 bytes.
+The connector that `underlay.Select` returns for a SNAP caps the MTU of every
+path and of the local AS at that, and a larger packet fails with
+`snaptun.ErrPacketTooBig` instead of being sent. For a smaller link, pass its
+MTU to `Select` (`--snap-link-mtu` in `scion-snap`).
+
+Packets towards the host are not covered: a remote sender still uses the
+SCION path MTU, which can be larger than what the tunnel carries.
 
 ## Tokens and the tunnel identity
 

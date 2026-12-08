@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"time"
 
@@ -30,6 +31,8 @@ import (
 	"github.com/scionproto/scion/pkg/snet/addrutil"
 	"github.com/scionproto/scion/private/app"
 	"github.com/scionproto/scion/private/tracing"
+
+	"github.com/frentsch/snap-go/endhost"
 )
 
 type addrInfo struct {
@@ -54,6 +57,11 @@ This command returns the relevant SCION address information for this host.
 
 Currently, this returns a sensible but arbitrary local address. In the general
 case, the host could have multiple SCION addresses.
+
+With --endhost-api, the address comes from the underlay: through a SNAP, it is
+the address that the SNAP assigns to this host's tunnel, which needs a tunnel
+to be opened; with the UDP underlay, it is this host's IP towards a router of
+the local AS.
 `,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := envFlags.LoadExternalVars(); err != nil {
@@ -69,7 +77,7 @@ case, the host could have multiple SCION addresses.
 
 			sd, err := envFlags.Connect(traceCtx)
 			if err != nil {
-				return serrors.Wrap("getting daemon connector", err)
+				return serrors.Wrap("connecting to the daemon or the endhost API", err)
 			}
 
 			defer func(sd daemon.Connector) {
@@ -87,7 +95,7 @@ case, the host could have multiple SCION addresses.
 				return err
 			}
 
-			localIP, err := addrutil.DefaultLocalIP(ctx, daemon.TopoQuerier{Connector: sd})
+			localIP, err := hostIP(cmd.Context(), &envFlags, sd, info.IA)
 			if err != nil {
 				return err
 			}
@@ -113,4 +121,58 @@ case, the host could have multiple SCION addresses.
 		"Write the output as machine readable json")
 
 	return cmd
+}
+
+// tunnelTimeout bounds opening a SNAP tunnel to learn the assigned address:
+// the identity registration and the handshake.
+const tunnelTimeout = 10 * time.Second
+
+// hostIP returns this host's IP in the local AS ia.
+//
+// With a daemon or a topology file, it is the local IP towards the control
+// service, as in the scion tool. The endhost API lists no services, so there
+// it comes from the underlay instead: through a SNAP, the address that the
+// SNAP assigns to a tunnel; with the UDP underlay, the local IP towards a
+// router of the local AS.
+func hostIP(
+	ctx context.Context,
+	env *environment,
+	sd daemon.Connector,
+	ia addr.IA,
+) (net.IP, error) {
+	ec, ok := sd.(endhost.Connector)
+	if !ok {
+		ctx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		return addrutil.DefaultLocalIP(ctx, daemon.TopoQuerier{Connector: sd})
+	}
+	ctx, cancel := context.WithTimeout(ctx, tunnelTimeout)
+	defer cancel()
+	dialer, _, err := env.Underlay(ctx, sd)
+	if err != nil {
+		return nil, serrors.Wrap("setting up the underlay", err)
+	}
+	if dialer != nil {
+		if c, ok := dialer.(io.Closer); ok {
+			defer c.Close()
+		}
+		conn, err := dialer.DialUnderlay(ctx, nil)
+		if err != nil {
+			return nil, serrors.Wrap("opening a SNAP tunnel", err)
+		}
+		defer conn.Close()
+		local, ok := conn.LocalAddr().(*net.UDPAddr)
+		if !ok {
+			return nil, serrors.New("unexpected local address of the SNAP tunnel",
+				"addr", conn.LocalAddr())
+		}
+		return local.IP, nil
+	}
+	for _, r := range ec.Underlays().Routers {
+		if r.IA == ia {
+			return addrutil.ResolveLocal(r.Address.Addr().AsSlice())
+		}
+	}
+	return nil, serrors.New("the endhost API reports no router for the local AS",
+		"isd_as", ia)
 }

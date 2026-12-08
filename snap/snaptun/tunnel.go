@@ -33,6 +33,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -60,6 +61,29 @@ const (
 	maxDatagram     = 65535
 )
 
+const (
+	// Overhead is the number of bytes that the tunnel adds to every SCION
+	// packet: the outer IPv4 (20) and UDP (8) headers, the data message
+	// header (16) and the Poly1305 tag (16). SNAP does not pad the packets,
+	// and the data plane is reachable over IPv4 only.
+	Overhead = 60
+	// DefaultLinkMTU is the MTU of the link to the data plane that a tunnel
+	// assumes if Config.LinkMTU is zero.
+	DefaultLinkMTU = 1500
+	// minLinkMTU is the smallest link MTU that a tunnel accepts: IPv4's
+	// minimum.
+	minLinkMTU = 576
+)
+
+// MTU returns the largest SCION packet that a tunnel carries over a link
+// with the given MTU, or over a link of DefaultLinkMTU if linkMTU is zero.
+func MTU(linkMTU uint16) uint16 {
+	if linkMTU == 0 {
+		linkMTU = DefaultLinkMTU
+	}
+	return linkMTU - Overhead
+}
+
 var (
 	// ErrAddressChanged is returned when a re-handshake assigns a different
 	// address than the first handshake. The application's SCION address is
@@ -72,6 +96,9 @@ var (
 	ErrSessionExpired = errors.New("SNAP session expired and could not be renewed")
 	// ErrNoSession is returned by WritePacket while no usable session exists.
 	ErrNoSession = errors.New("no usable SNAP session")
+	// ErrPacketTooBig is returned by WritePacket for a SCION packet larger
+	// than the tunnel's MTU.
+	ErrPacketTooBig = errors.New("SCION packet too big for the SNAP tunnel")
 )
 
 // Timers configures the timing of the tunnel. A zero field takes the
@@ -123,6 +150,10 @@ type Config struct {
 	PresharedKey Key
 	// Timers configures the timing; zero fields take the defaults.
 	Timers Timers
+	// LinkMTU is the MTU of the link to the data plane. The tunnel carries
+	// SCION packets of up to LinkMTU - Overhead bytes. Zero means
+	// DefaultLinkMTU.
+	LinkMTU uint16
 }
 
 // Tunnel is an established SNAP tunnel. It is safe for concurrent use.
@@ -161,6 +192,12 @@ func Dial(ctx context.Context, conn *net.UDPConn, cfg Config) (*Tunnel, error) {
 		return nil, serrors.New("invalid data plane address")
 	}
 	cfg.DataPlane = netip.AddrPortFrom(cfg.DataPlane.Addr().Unmap(), cfg.DataPlane.Port())
+	if cfg.LinkMTU == 0 {
+		cfg.LinkMTU = DefaultLinkMTU
+	}
+	if cfg.LinkMTU < minLinkMTU {
+		return nil, serrors.New("link MTU too small", "link_mtu", cfg.LinkMTU, "min", minLinkMTU)
+	}
 	t := &Tunnel{
 		cfg:         cfg,
 		timers:      cfg.Timers.withDefaults(),
@@ -258,8 +295,12 @@ func (t *Tunnel) closeWithError(err error) {
 	}
 }
 
-// WritePacket sends a SCION packet through the tunnel.
+// WritePacket sends a SCION packet through the tunnel. A packet larger than
+// MTU fails with ErrPacketTooBig and is not sent.
 func (t *Tunnel) WritePacket(p []byte) error {
+	if mtu := t.MTU(); len(p) > int(mtu) {
+		return fmt.Errorf("%w: %d bytes, MTU %d", ErrPacketTooBig, len(p), mtu)
+	}
 	now := time.Now()
 	t.mu.Lock()
 	if t.closed {
@@ -283,6 +324,11 @@ func (t *Tunnel) WritePacket(p []byte) error {
 	t.lastSent = now
 	t.mu.Unlock()
 	return nil
+}
+
+// MTU returns the largest SCION packet that the tunnel carries.
+func (t *Tunnel) MTU() uint16 {
+	return MTU(t.cfg.LinkMTU)
 }
 
 // ReadPacket reads the next SCION packet from the tunnel into b. A packet

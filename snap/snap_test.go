@@ -310,3 +310,17 @@ func TestDialerCloseWithStaticToken(t *testing.T) {
 	require.NoError(t, d.Close())
 	require.NoError(t, d.Close(), "Close is idempotent")
 }
+
+func TestDialerMTU(t *testing.T) {
+	f := &fakeControl{address: "192.0.2.1:4433", key: key(1)}
+	srv := f.start(t)
+	d, err := snap.NewDialer(context.Background(), snap.Config{ControlURL: srv.URL})
+	require.NoError(t, err)
+	defer d.Close()
+	assert.Equal(t, uint16(1440), d.MTU(), "a 1500-byte link by default")
+
+	d, err = snap.NewDialer(context.Background(), snap.Config{ControlURL: srv.URL, LinkMTU: 1280})
+	require.NoError(t, err)
+	defer d.Close()
+	assert.Equal(t, uint16(1220), d.MTU())
+}

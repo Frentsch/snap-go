@@ -110,7 +110,7 @@ func TestEnvironmentUnderlayMode(t *testing.T) {
 			e := newEnv(t, tc.flags, tc.env)
 			// Without the endhost API, every valid mode except "snap" falls
 			// back to the UDP underlay; "snap" is an error.
-			_, err := e.Underlay(context.Background(), nil)
+			_, _, err := e.Underlay(context.Background(), nil)
 			if tc.wantErr {
 				assert.ErrorContains(t, err, "invalid underlay")
 			} else if e.underlay != "snap" {

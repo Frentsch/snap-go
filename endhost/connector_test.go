@@ -133,42 +133,33 @@ func TestConnectorSnapOnly(t *testing.T) {
 		},
 	}
 
-	t.Run("without default next hop", func(t *testing.T) {
-		fake := &endhosttest.Server{Underlays: underlays, Pages: upPages(t)}
-		conn, err := newConnector(t, fake)
-		require.NoError(t, err)
-		_, err = conn.Paths(context.Background(), ia120, 0, types.PathReqFlags{})
-		assert.Error(t, err)
-	})
+	// Without routers, the paths have no next hop; the SNAP underlay sets
+	// the data plane (package underlay).
+	fake := &endhosttest.Server{Underlays: underlays, Pages: upPages(t)}
+	conn, err := newConnector(t, fake)
+	require.NoError(t, err)
+	ctx := context.Background()
 
-	t.Run("with default next hop", func(t *testing.T) {
-		fake := &endhosttest.Server{Underlays: underlays, Pages: upPages(t)}
-		snapDP := &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 4433}
-		conn, err := newConnector(t, fake, endhost.WithDefaultNextHop(snapDP))
-		require.NoError(t, err)
-		ctx := context.Background()
+	ia, err := conn.LocalIA(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, ia111, ia)
 
-		ia, err := conn.LocalIA(ctx)
-		require.NoError(t, err)
-		assert.Equal(t, ia111, ia)
+	info, err := conn.ASInfo(ctx, 0)
+	require.NoError(t, err)
+	assert.Equal(t, uint16(endhost.DefaultMTU), info.MTU)
 
-		info, err := conn.ASInfo(ctx, 0)
-		require.NoError(t, err)
-		assert.Equal(t, uint16(endhost.DefaultMTU), info.MTU)
+	start, end, err := conn.PortRange(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, endhost.AllPorts, endhost.PortRange{Start: start, End: end})
 
-		start, end, err := conn.PortRange(ctx)
-		require.NoError(t, err)
-		assert.Equal(t, endhost.AllPorts, endhost.PortRange{Start: start, End: end})
+	paths, err := conn.Paths(ctx, ia120, 0, types.PathReqFlags{})
+	require.NoError(t, err)
+	require.Len(t, paths, 1)
+	assert.Nil(t, paths[0].UnderlayNextHop())
 
-		paths, err := conn.Paths(ctx, ia120, 0, types.PathReqFlags{})
-		require.NoError(t, err)
-		require.Len(t, paths, 1)
-		assert.Equal(t, snapDP.String(), paths[0].UnderlayNextHop().String())
-
-		assert.Equal(t, []endhost.Snap{
-			{Address: "snap.example.org:443", IAs: []addr.IA{ia111}},
-		}, conn.Underlays().Snaps)
-	})
+	assert.Equal(t, []endhost.Snap{
+		{Address: "snap.example.org:443", IAs: []addr.IA{ia111}},
+	}, conn.Underlays().Snaps)
 }
 
 func TestConnectorLocalIA(t *testing.T) {
@@ -219,4 +210,25 @@ func TestConnectorEmptyPortRange(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, start)
 	assert.Zero(t, end)
+}
+
+func TestConnectorNoRouterForInterface(t *testing.T) {
+	// The endhost API lists routers, but none for the path's first interface
+	// (111#B to 120): that stays an error, unlike in a SNAP-only AS.
+	fake := &endhosttest.Server{
+		Underlays: &pb.ListUnderlaysResponse{
+			Udp: &pb.UdpUnderlay{
+				Routers: []*pb.Router{{
+					IsdAs:      uint64(ia111),
+					Address:    "10.0.0.2:30042",
+					Interfaces: []uint32{uint32(graph.If_111_A_112_X)},
+				}},
+			},
+		},
+		Pages: upPages(t),
+	}
+	conn, err := newConnector(t, fake)
+	require.NoError(t, err)
+	_, err = conn.Paths(context.Background(), ia120, 0, types.PathReqFlags{})
+	assert.ErrorContains(t, err, "no router for the first interface")
 }

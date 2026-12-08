@@ -54,6 +54,7 @@ type environment struct {
 	underlayFlag *pflag.Flag
 	aaURL        string
 	aaFlag       *pflag.Flag
+	linkMTU      uint16
 	apiKey       string
 
 	// tokenSource is set by Connect.
@@ -82,6 +83,9 @@ API key in the `+apiKeyEnv+` environment variable, instead of using a fixed
 token from `+endhostTokenEnv+`. The tokens are renewed before they expire.
 (default $`+aaURLEnv+`)`)
 	e.aaFlag = fs.Lookup("aa")
+	fs.Uint16Var(&e.linkMTU, "snap-link-mtu", 0,
+		`MTU of the link to the SNAP. The tunnel carries SCION packets of up to this
+MTU minus 60 bytes, and path MTUs are capped at that. (default 1500)`)
 }
 
 // LoadExternalVars loads the scion tool's environment and the endhost API
@@ -180,15 +184,16 @@ func (e *environment) Connect(ctx context.Context) (daemon.Connector, error) {
 }
 
 // Underlay returns the underlay dialer for the SCION sockets, or nil for the
-// UDP underlay. With a SNAP, it also sets the SNAP data plane as the next hop
-// of the connector's paths.
+// UDP underlay, and the connector to take the paths from. With a SNAP, the
+// connector wraps sd: its paths have the SNAP data plane as the next hop and
+// at most the tunnel's MTU.
 func (e *environment) Underlay(
 	ctx context.Context,
 	sd daemon.Connector,
-) (snet.UnderlayDialer, error) {
+) (snet.UnderlayDialer, daemon.Connector, error) {
 	mode, err := underlay.ParseMode(e.underlay)
 	if err != nil {
-		return nil, err
+		return nil, sd, err
 	}
-	return underlay.Select(ctx, sd, mode, e.tokenSource)
+	return underlay.Select(ctx, sd, mode, e.tokenSource, e.linkMTU)
 }

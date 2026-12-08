@@ -18,7 +18,6 @@ import (
 	"context"
 	"net"
 	"net/netip"
-	"sync/atomic"
 	"time"
 
 	"github.com/scionproto/scion/pkg/addr"
@@ -42,9 +41,8 @@ const DefaultMTU = 1280
 type ConnectorOption func(*connectorOptions)
 
 type connectorOptions struct {
-	localIA        addr.IA
-	maxPages       int
-	defaultNextHop *net.UDPAddr
+	localIA  addr.IA
+	maxPages int
 }
 
 // WithLocalIA selects the local AS. It is required if the endhost API
@@ -64,26 +62,16 @@ func WithMaxPages(n int) ConnectorOption {
 	}
 }
 
-// WithDefaultNextHop sets the underlay next hop of paths whose first
-// interface has no known router. A SNAP host uses the address of the SNAP
-// data plane, because the tunnel carries all its packets.
-func WithDefaultNextHop(nextHop *net.UDPAddr) ConnectorOption {
-	return func(o *connectorOptions) {
-		o.defaultNextHop = nextHop
-	}
-}
-
 // connector is a daemon.Connector that gets its information from the SCION
 // endhost API instead of a daemon.
 type connector struct {
-	client         *Client
-	localIA        addr.IA
-	mtu            uint16
-	interfaces     map[uint16]netip.AddrPort
-	portRange      PortRange
-	underlays      Underlays
-	maxPages       int
-	defaultNextHop atomic.Pointer[net.UDPAddr]
+	client     *Client
+	localIA    addr.IA
+	mtu        uint16
+	interfaces map[uint16]netip.AddrPort
+	portRange  PortRange
+	underlays  Underlays
+	maxPages   int
 }
 
 // NewConnector creates a Connector that uses the SCION endhost API.
@@ -128,7 +116,6 @@ func NewConnector(
 		underlays:  u,
 		maxPages:   o.maxPages,
 	}
-	c.defaultNextHop.Store(o.defaultNextHop)
 	for _, as := range u.LocalASes {
 		if as.IA == localIA && as.MTU > 0 {
 			c.mtu = as.MTU
@@ -164,15 +151,6 @@ type Connector interface {
 	// Underlays returns the underlays that the endhost API reported when the
 	// connector was created, for example to find the SNAPs of the local AS.
 	Underlays() Underlays
-	// SetDefaultNextHop sets the next hop of paths whose first interface has
-	// no known router, as WithDefaultNextHop does. A host that
-	// connects through a SNAP sets it to the SNAP data plane once it knows
-	// the data plane.
-	SetDefaultNextHop(nextHop *net.UDPAddr)
-}
-
-func (c *connector) SetDefaultNextHop(nextHop *net.UDPAddr) {
-	c.defaultNextHop.Store(nextHop)
 }
 
 func (c *connector) Underlays() Underlays {
@@ -256,11 +234,13 @@ func (c *connector) translatePath(comb combinator.Path) (snet.Path, error) {
 	if len(ifaces) == 0 {
 		return nil, serrors.New("path without interfaces")
 	}
-	nextHop := c.defaultNextHop.Load()
+	// In an AS without routers in the endhost API, which a host reaches
+	// only through a SNAP, the path has no next hop; the SNAP underlay sets
+	// the data plane (see package underlay).
+	var nextHop *net.UDPAddr
 	if a, ok := c.interfaces[uint16(ifaces[0].ID)]; ok {
 		nextHop = net.UDPAddrFromAddrPort(a)
-	}
-	if nextHop == nil {
+	} else if len(c.interfaces) > 0 {
 		return nil, serrors.New("no router for the first interface of the path",
 			"interface", ifaces[0].ID)
 	}

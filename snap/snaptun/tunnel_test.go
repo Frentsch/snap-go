@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -253,4 +254,45 @@ func TestReplayWindow(t *testing.T) {
 	assert.True(t, w.check(10*ringBits-1))
 	assert.False(t, w.check(10*ringBits))
 	assert.False(t, w.check(rejectAfterMessages))
+}
+
+func TestMTU(t *testing.T) {
+	assert.Equal(t, uint16(1440), MTU(0))
+	assert.Equal(t, uint16(1220), MTU(1280))
+
+	r := newTestResponder(t)
+	tun, err := dialTest(t, r, Timers{})
+	require.NoError(t, err)
+	require.Equal(t, uint16(1440), tun.MTU(), "a 1500-byte link by default")
+
+	// A packet of exactly the MTU goes through; one byte more is refused
+	// before it is sent.
+	roundTrip(t, tun, strings.Repeat("x", int(tun.MTU())))
+	r.mu.Lock()
+	sent := len(r.received)
+	r.mu.Unlock()
+	err = tun.WritePacket(make([]byte, tun.MTU()+1))
+	assert.ErrorIs(t, err, ErrPacketTooBig)
+	time.Sleep(50 * time.Millisecond)
+	r.mu.Lock()
+	assert.Equal(t, sent, len(r.received), "the oversized packet is not sent")
+	r.mu.Unlock()
+}
+
+func TestLinkMTU(t *testing.T) {
+	r := newTestResponder(t)
+	id, err := NewIdentity()
+	require.NoError(t, err)
+	cfg := Config{Identity: id, ServerKey: r.id.Public, DataPlane: r.addr(), LinkMTU: 1280}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	tun, err := Dial(ctx, listenLocal(t), cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tun.Close() })
+	assert.Equal(t, uint16(1220), tun.MTU())
+	assert.ErrorIs(t, tun.WritePacket(make([]byte, 1221)), ErrPacketTooBig)
+
+	cfg.LinkMTU = 500
+	_, err = Dial(ctx, listenLocal(t), cfg)
+	assert.Error(t, err, "link MTU below IPv4's minimum")
 }
