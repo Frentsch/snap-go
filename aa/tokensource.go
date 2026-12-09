@@ -36,6 +36,13 @@ const (
 	MinTokenLifetime = 10 * time.Second
 )
 
+// The range of token lifetimes that the AA issues. It clamps requested
+// lifetimes to it.
+const (
+	MinValidity = 900 * time.Second
+	MaxValidity = 86400 * time.Second
+)
+
 // DefaultDeviceID is the device ID that the Rust client bindings send if the
 // application sets none.
 const DefaultDeviceID = "no-device-id"
@@ -48,6 +55,7 @@ type TokenSource struct {
 	client   *Client
 	apiKey   string
 	deviceID string
+	validity int32
 
 	refreshThreshold time.Duration
 	retryDelay       time.Duration
@@ -73,6 +81,17 @@ type TokenSourceOption func(*TokenSource)
 func WithDeviceID(id string) TokenSourceOption {
 	return func(t *TokenSource) {
 		t.deviceID = id
+	}
+}
+
+// WithValidity sets the lifetime of the tokens that the source requests from
+// the AA. The default, 0, requests the AA's default lifetime (one hour); the
+// AA clamps other values to [MinValidity, MaxValidity]. The shortest lifetime
+// is useful to test the renewal, which happens RefreshThreshold before a token
+// expires.
+func WithValidity(validity time.Duration) TokenSourceOption {
+	return func(t *TokenSource) {
+		t.validity = int32(validity / time.Second)
 	}
 }
 
@@ -190,7 +209,7 @@ func (t *TokenSource) GoString() string {
 // exchange gets a token from the AA and returns it with its expiry and the
 // discovery URL.
 func (t *TokenSource) exchange(ctx context.Context) (string, time.Time, string, error) {
-	res, err := t.client.AuthenticateByKey(ctx, t.apiKey, t.deviceID, 0)
+	res, err := t.client.AuthenticateByKey(ctx, t.apiKey, t.deviceID, t.validity)
 	if err != nil {
 		return "", time.Time{}, "", err
 	}

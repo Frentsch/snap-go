@@ -62,6 +62,7 @@ type environment struct {
 	underlayFlag  *pflag.Flag
 	aaURL         string
 	aaFlag        *pflag.Flag
+	aaValidity    time.Duration
 	linkMTU       uint16
 	apiKey        string
 
@@ -100,6 +101,9 @@ API key in the `+apiKeyEnv+` environment variable, instead of using a fixed
 token from `+endhostTokenEnv+`. The tokens are renewed before they expire.
 (default $`+aaURLEnv+`)`)
 	e.aaFlag = fs.Lookup("aa")
+	fs.DurationVar(&e.aaValidity, "aa-token-validity", 0,
+		`Lifetime of the SNAP tokens to request from the AA, between 15m and 24h, for
+example 15m to test the renewal. 0 requests the AA's default (one hour).`)
 	fs.Uint16Var(&e.linkMTU, "snap-link-mtu", 0,
 		`MTU of the link to the SNAP. The tunnel carries SCION packets of up to this
 MTU minus 60 bytes, and path MTUs are capped at that. (default 1500)`)
@@ -138,6 +142,12 @@ func (e *environment) Validate() error {
 		return fmt.Errorf("set either %s or %s, not both", endhostTokenEnv, apiKeyEnv)
 	case e.apiKey != "" && e.aaURL == "":
 		return fmt.Errorf("%s requires --aa or %s", apiKeyEnv, aaURLEnv)
+	case e.aaValidity != 0 && e.apiKey == "":
+		return fmt.Errorf("--aa-token-validity requires --aa")
+	case e.aaValidity != 0 &&
+		(e.aaValidity < aa.MinValidity || e.aaValidity > aa.MaxValidity):
+		return fmt.Errorf("--aa-token-validity must be 0 or between %s and %s, "+
+			"the range of the AA", aa.MinValidity, aa.MaxValidity)
 	case e.aaURL != "" && e.apiKey == "":
 		return fmt.Errorf("--aa requires the API key in %s", apiKeyEnv)
 	}
@@ -168,7 +178,7 @@ func (e *environment) newTokenSource(ctx context.Context) (endhost.TokenSource, 
 		if err != nil {
 			return nil, err
 		}
-		ts, err := aa.NewTokenSource(ctx, client, e.apiKey)
+		ts, err := aa.NewTokenSource(ctx, client, e.apiKey, aa.WithValidity(e.aaValidity))
 		if err != nil {
 			return nil, err
 		}

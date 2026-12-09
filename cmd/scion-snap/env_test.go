@@ -176,6 +176,27 @@ func TestEnvironmentAAValidation(t *testing.T) {
 			env:   map[string]string{apiKeyEnv: "aakey_x"},
 			want:  "requires --aa",
 		},
+		"token validity": {
+			flags: append([]string{"--aa", "https://aa.example.org",
+				"--aa-token-validity", "15m"}, api...),
+			env: map[string]string{apiKeyEnv: "aakey_x"},
+		},
+		"token validity too short": {
+			flags: append([]string{"--aa", "https://aa.example.org",
+				"--aa-token-validity", "3m"}, api...),
+			env:  map[string]string{apiKeyEnv: "aakey_x"},
+			want: "between 15m0s and 24h0m0s",
+		},
+		"token validity too long": {
+			flags: append([]string{"--aa", "https://aa.example.org",
+				"--aa-token-validity", "48h"}, api...),
+			env:  map[string]string{apiKeyEnv: "aakey_x"},
+			want: "between 15m0s and 24h0m0s",
+		},
+		"token validity without AA": {
+			flags: append([]string{"--aa-token-validity", "15m"}, api...),
+			want:  "requires --aa",
+		},
 		"AA without API key": {
 			flags: append([]string{"--aa", "https://aa.example.org"}, api...),
 			want:  "requires the API key",
