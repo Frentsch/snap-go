@@ -23,23 +23,29 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/scionproto/scion/pkg/daemon"
+	"github.com/scionproto/scion/pkg/log"
 	"github.com/scionproto/scion/pkg/snet"
 	"github.com/scionproto/scion/private/app/flag"
 
 	"github.com/frentsch/snap-go/aa"
+	"github.com/frentsch/snap-go/discovery"
 	"github.com/frentsch/snap-go/endhost"
 	"github.com/frentsch/snap-go/underlay"
 )
 
 const (
-	endhostAPIEnv   = "SCION_ENDHOST_API"
-	endhostTokenEnv = "SCION_ENDHOST_TOKEN"
-	underlayEnv     = "SCION_UNDERLAY"
-	aaURLEnv        = "SCION_AA_URL"
-	apiKeyEnv       = "SCION_AA_API_KEY"
+	endhostAPIEnv       = "SCION_ENDHOST_API"
+	endhostDiscoveryEnv = "SCION_ENDHOST_DISCOVERY"
+	endhostTokenEnv     = "SCION_ENDHOST_TOKEN"
+	underlayEnv         = "SCION_UNDERLAY"
+	aaURLEnv            = "SCION_AA_URL"
+	apiKeyEnv           = "SCION_AA_API_KEY"
 
-	// connectTimeout bounds the initial ListUnderlays call.
+	// connectTimeout bounds the initial ListUnderlays call to one endhost
+	// API, and the request to the discovery service.
 	connectTimeout = 5 * time.Second
+	// selectTimeout bounds the selection of a discovered endhost API.
+	selectTimeout = 15 * time.Second
 )
 
 // environment extends the scion tool's environment (--sciond, --config-dir,
@@ -47,18 +53,23 @@ const (
 type environment struct {
 	flag.SCIONEnvironment
 
-	endhostAPI   string
-	endhostFlag  *pflag.Flag
-	endhostToken string
-	underlay     string
-	underlayFlag *pflag.Flag
-	aaURL        string
-	aaFlag       *pflag.Flag
-	linkMTU      uint16
-	apiKey       string
+	endhostAPI    string
+	endhostFlag   *pflag.Flag
+	discoveryURL  string
+	discoveryFlag *pflag.Flag
+	endhostToken  string
+	underlay      string
+	underlayFlag  *pflag.Flag
+	aaURL         string
+	aaFlag        *pflag.Flag
+	linkMTU       uint16
+	apiKey        string
 
 	// tokenSource is set by Connect.
 	tokenSource endhost.TokenSource
+	// selectedAPI is the endhost API that Connect uses, the configured or a
+	// discovered one.
+	selectedAPI string
 }
 
 // Register registers the flags of the scion tool and of scion-snap.
@@ -72,6 +83,12 @@ AA with --aa.
 --sciond takes priority over --endhost-api, which takes priority over --config-dir.
 (default $`+endhostAPIEnv+`)`)
 	e.endhostFlag = fs.Lookup("endhost-api")
+	fs.StringVar(&e.discoveryURL, "endhost-discovery", "",
+		`Find the endhost API through the endhost API discovery service at the
+specified URL, if --endhost-api is not set. With --aa, the default is the
+discovery URL that the AA sends, or else `+discovery.GlobalURL+`.
+(default $`+endhostDiscoveryEnv+`)`)
+	e.discoveryFlag = fs.Lookup("endhost-discovery")
 	fs.StringVar(&e.underlay, "underlay", "",
 		`Underlay for SCION packets with --endhost-api: "auto", "udp" or "snap".
 "auto" uses a SNAP if the local AS offers SNAPs but no UDP routers.
@@ -97,6 +114,9 @@ func (e *environment) LoadExternalVars() error {
 	if v, ok := os.LookupEnv(endhostAPIEnv); ok && !e.endhostFlag.Changed {
 		e.endhostAPI = v
 	}
+	if v, ok := os.LookupEnv(endhostDiscoveryEnv); ok && !e.discoveryFlag.Changed {
+		e.discoveryURL = v
+	}
 	if v, ok := os.LookupEnv(underlayEnv); ok && !e.underlayFlag.Changed {
 		e.underlay = v
 	}
@@ -110,8 +130,8 @@ func (e *environment) LoadExternalVars() error {
 	return nil
 }
 
-// Validate accepts an endhost API as an alternative to --sciond and
-// --config-dir.
+// Validate accepts an endhost API, configured or discovered, as an
+// alternative to --sciond and --config-dir.
 func (e *environment) Validate() error {
 	switch {
 	case e.endhostToken != "" && e.apiKey != "":
@@ -121,15 +141,22 @@ func (e *environment) Validate() error {
 	case e.aaURL != "" && e.apiKey == "":
 		return fmt.Errorf("--aa requires the API key in %s", apiKeyEnv)
 	}
-	if e.EndhostAPI() != "" {
+	if e.useEndhostAPI() {
 		return nil
 	}
 	return e.SCIONEnvironment.Validate()
 }
 
-// EndhostAPI returns the URL of the endhost API, or the empty string.
+// EndhostAPI returns the URL of the configured endhost API, or the empty
+// string.
 func (e *environment) EndhostAPI() string {
 	return e.endhostAPI
+}
+
+// useEndhostAPI returns whether paths come from an endhost API: a configured
+// one, or one found through discovery with --endhost-discovery or --aa.
+func (e *environment) useEndhostAPI() bool {
+	return e.endhostAPI != "" || e.discoveryURL != "" || e.apiKey != ""
 }
 
 // newTokenSource returns the source of the bearer token for the endhost API
@@ -157,9 +184,11 @@ func (e *environment) newTokenSource(ctx context.Context) (endhost.TokenSource, 
 //  1. the daemon, if one is configured (--sciond, SCION_DAEMON or the
 //     environment file);
 //  2. the endhost API, if configured;
-//  3. otherwise standalone mode from --config-dir, as the scion tool does.
+//  3. an endhost API found through discovery, with --endhost-discovery or
+//     --aa;
+//  4. otherwise standalone mode from --config-dir, as the scion tool does.
 func (e *environment) Connect(ctx context.Context) (daemon.Connector, error) {
-	if e.EndhostAPI() == "" || e.Daemon() != "" {
+	if !e.useEndhostAPI() || e.Daemon() != "" {
 		return daemon.NewAutoConnector(ctx,
 			daemon.WithDaemon(e.Daemon()),
 			daemon.WithConfigDir(e.ConfigDir()),
@@ -174,13 +203,56 @@ func (e *environment) Connect(ctx context.Context) (daemon.Connector, error) {
 	if ts != nil {
 		opts = append(opts, endhost.WithTokenSource(ts))
 	}
-	client, err := endhost.NewClient(e.EndhostAPI(), opts...)
+	connect := func(ctx context.Context, url string) (endhost.Connector, error) {
+		client, err := endhost.NewClient(url, opts...)
+		if err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(ctx, connectTimeout)
+		defer cancel()
+		return endhost.NewConnector(ctx, client)
+	}
+	if e.endhostAPI != "" {
+		conn, err := connect(ctx, e.endhostAPI)
+		if err != nil {
+			return nil, err
+		}
+		e.selectedAPI = e.endhostAPI
+		return conn, nil
+	}
+
+	discoveryURL := e.discoveryURL
+	if aats, ok := ts.(*aa.TokenSource); ok && discoveryURL == "" {
+		discoveryURL = aats.DiscoveryURL()
+	}
+	if discoveryURL == "" {
+		discoveryURL = discovery.GlobalURL
+	}
+	dc, err := discovery.NewClient(discoveryURL)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
+	dctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
-	return endhost.NewConnector(ctx, client)
+	groups, err := dc.EndhostAPIs(dctx)
+	if err != nil {
+		return nil, fmt.Errorf("discovering endhost APIs at %s: %w", discoveryURL, err)
+	}
+	sctx, cancel := context.WithTimeout(ctx, selectTimeout)
+	defer cancel()
+	url, conn, err := discovery.Select(sctx, groups, discovery.SelectConfig{}, connect)
+	if err != nil {
+		return nil, fmt.Errorf("endhost APIs from %s: %w", discoveryURL, err)
+	}
+	log.Info("Selected endhost API", "url", url, "discovery", discoveryURL)
+	e.selectedAPI = url
+	return conn, nil
+}
+
+// SelectedEndhostAPI returns the endhost API that Connect uses, or the empty
+// string if it uses none.
+func (e *environment) SelectedEndhostAPI() string {
+	return e.selectedAPI
 }
 
 // Underlay returns the underlay dialer for the SCION sockets, or nil for the

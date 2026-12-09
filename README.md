@@ -17,6 +17,7 @@ Working name; meant for the scionproto-contrib organization.
 | Package | Contents |
 | --- | --- |
 | `snap` | `snap.Dialer`: an `snet.UnderlayDialer` that opens SCION sockets through a SNAP tunnel and keeps the tunnel identity registered; the SNAP control client (`GetSnapDataPlaneAddress`, `RegisterSnapTunIdentity`) |
+| `discovery` | Client of Anapaya's endhost API discovery service, and `discovery.Select`, which picks an endhost API from the discovered groups as scion-stack does |
 | `aa` | `aa.TokenSource`: SNAP tokens from the Anapaya AA in exchange for an API key, renewed before they expire |
 | `snap/snaptun` | The WireGuard-format tunnel: handshake, transport, replay window, sessions. `snaptun.Tunnel` is the client; `snaptun.Server` is the responder of a SNAP data plane (first part of the Go SNAP server) |
 | `snap/server` | The SNAP control plane (server side of `SnapControl`): SNAP token verification with a static Ed25519 key and/or a JWKS URL, and the identity registry, which is the tunnel server's authorizer. Follows the Rust SNAP's `snap-control` |
@@ -25,7 +26,7 @@ Working name; meant for the scionproto-contrib organization.
 | `endhost` | **Interim** SCION endhost API client (`ListUnderlays`, `ListSegments`) and `endhost.Connector`, a `daemon.Connector` that replaces the daemon |
 | `endhost/server` | **Interim** endhost API server for a SNAP's AS: `ListUnderlays` announces the SNAP, `ListSegments` asks the AS's control service |
 | `endhost/endhosttest` | A fake endhost API server for tests |
-| `cmd/scion-snap` | `ping`, `showpaths`, `traceroute` and `address` of the `scion` tool, with `--endhost-api`, `--underlay` and `--aa` |
+| `cmd/scion-snap` | `ping`, `showpaths`, `traceroute` and `address` of the `scion` tool, with `--endhost-api` or `--endhost-discovery`, `--underlay` and `--aa` |
 | `cmd/snap-server` | A SNAP: tunnel server, gateway, control plane and optionally the interim endhost API, configured by a TOML file |
 | `gen/` | Generated protobuf and ConnectRPC code |
 
@@ -79,6 +80,37 @@ scion-sdk. Close the dialer to stop the registrations.
 `scion-snap` reads the API key from `SCION_AA_API_KEY` and the AA URL from
 `--aa` or `SCION_AA_URL`, as an alternative to a fixed token in
 `SCION_ENDHOST_TOKEN`.
+
+## Endhost API discovery
+
+A host does not need to know its endhost API. Anapaya's endhost API discovery
+service lists them in groups, ordered by priority; the AA sends the URL of the
+service for the API key with each token, and
+`https://discovery.scion.anapaya.net` (`discovery.GlobalURL`) is the global
+one. The discovery service needs no token.
+
+```go
+dc, err := discovery.NewClient(ts.DiscoveryURL()) // or discovery.GlobalURL
+groups, err := dc.EndhostAPIs(ctx)
+apiURL, conn, err := discovery.Select(ctx, groups, discovery.SelectConfig{},
+	func(ctx context.Context, url string) (endhost.Connector, error) {
+		client, err := endhost.NewClient(url, endhost.WithTokenSource(ts))
+		if err != nil {
+			return nil, err
+		}
+		return endhost.NewConnector(ctx, client)
+	})
+```
+
+`discovery.Select` tries two random APIs of each of the first five groups,
+starting group k after k × 500 ms or as soon as all tried APIs of group k-1
+have failed, and returns the first that answers; it closes the others. The
+values are those of scion-stack in scion-sdk.
+
+`scion-snap` discovers the endhost API when `--endhost-api` is not set and
+either `--aa` (with the AA's discovery URL, else the global one) or
+`--endhost-discovery` (`SCION_ENDHOST_DISCOVERY`) is. `--log.level info` shows
+the selected API.
 
 ## The interim endhost API client
 
