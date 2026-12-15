@@ -78,3 +78,42 @@ func TestRegistryOneKeyPerIdentity(t *testing.T) {
 	assert.False(t, r.Authorized(now, ident(1)))
 	assert.Equal(t, 2, r.Len())
 }
+
+func TestRegistryRevocationEpoch(t *testing.T) {
+	r := server.NewRegistry()
+	now := time.Now()
+	_, ok := r.AuthorizedUntil(now, ident(1))
+	assert.False(t, ok)
+
+	epoch := r.RevocationEpoch()
+	r.Register(now, "jti-1", ident(1), time.Minute)
+	until, ok := r.AuthorizedUntil(now, ident(1))
+	assert.True(t, ok)
+	assert.Equal(t, now.Add(time.Minute), until)
+	_, ok = r.AuthorizedUntil(now.Add(time.Minute), ident(1))
+	assert.False(t, ok, "expired")
+	assert.Equal(t, epoch, r.RevocationEpoch(), "a new registration revokes nothing")
+
+	// A renewal extends the registration and revokes nothing.
+	r.Register(now.Add(10*time.Second), "jti-2", ident(1), time.Minute)
+	assert.Equal(t, epoch, r.RevocationEpoch())
+
+	// A registration that ends earlier shortens the authorization.
+	r.Register(now.Add(20*time.Second), "jti-3", ident(1), 10*time.Second)
+	assert.NotEqual(t, epoch, r.RevocationEpoch())
+	until, _ = r.AuthorizedUntil(now.Add(20*time.Second), ident(1))
+	assert.Equal(t, now.Add(30*time.Second), until)
+
+	// Another identity under the key revokes the first.
+	epoch = r.RevocationEpoch()
+	r.Register(now.Add(20*time.Second), "jti-3", ident(2), time.Minute)
+	assert.NotEqual(t, epoch, r.RevocationEpoch())
+	_, ok = r.AuthorizedUntil(now.Add(20*time.Second), ident(1))
+	assert.False(t, ok)
+
+	// Once removed as expired, a replaced identity revokes nothing.
+	epoch = r.RevocationEpoch()
+	r.RemoveExpired(now.Add(2 * time.Minute))
+	r.Register(now.Add(2*time.Minute), "jti-3", ident(3), time.Minute)
+	assert.Equal(t, epoch, r.RevocationEpoch())
+}

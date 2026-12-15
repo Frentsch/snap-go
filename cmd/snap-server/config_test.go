@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -63,12 +64,25 @@ func TestLoadConfig(t *testing.T) {
 	assert.Equal(t, duration(10*time.Minute), c.Tokens.JWKSRefresh)
 	assert.False(t, c.EndhostAPI.Enabled)
 	assert.Nil(t, c.Gateway.AnswerSCMP, "on by default")
+	assert.GreaterOrEqual(t, c.Tunnel.Sockets, 1)
+	if runtime.GOOS == "linux" {
+		assert.Equal(t, runtime.GOMAXPROCS(0), c.Tunnel.Sockets)
+	}
+	assert.Zero(t, c.Tunnel.ReadBuffer, "default left to snaptun")
 
 	c, err = loadConfig(writeConfig(t,
 		replace(validConfig, "[control]", "answer_scmp = false\n[control]")))
 	require.NoError(t, err)
 	require.NotNil(t, c.Gateway.AnswerSCMP)
 	assert.False(t, *c.Gateway.AnswerSCMP)
+
+	c, err = loadConfig(writeConfig(t, replace(replace(validConfig,
+		`key_file = "tunnel.key"`, "key_file = \"tunnel.key\"\nsockets = 3\nread_buffer = 1048576"),
+		"[control]", "read_buffer = -1\n[control]")))
+	require.NoError(t, err)
+	assert.Equal(t, 3, c.Tunnel.Sockets)
+	assert.Equal(t, 1<<20, c.Tunnel.ReadBuffer)
+	assert.Equal(t, -1, c.Gateway.ReadBuffer)
 }
 
 func TestLoadConfigErrors(t *testing.T) {
@@ -80,6 +94,7 @@ func TestLoadConfigErrors(t *testing.T) {
 		"tls cert only":     replace(validConfig, "[tokens]", "tls_cert = \"c.pem\"\n[tokens]"),
 		"missing topology":  replace(validConfig, `topology = "topology.json"`, ""),
 		"bad jwks interval": replace(validConfig, "[tokens]", "[tokens]\njwks_refresh = \"soon\""),
+		"negative sockets":  replace(validConfig, `key_file = "tunnel.key"`, "key_file = \"tunnel.key\"\nsockets = -1"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := loadConfig(writeConfig(t, content))

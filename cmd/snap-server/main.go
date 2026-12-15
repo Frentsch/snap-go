@@ -127,19 +127,16 @@ func run(ctx context.Context, cfgPath string) error {
 	if err != nil {
 		return fmt.Errorf("tunnel.listen: %w", err)
 	}
-	conn, err := net.ListenUDP("udp", tunAddr)
-	if err != nil {
-		return err
-	}
-	tun, err := snaptun.NewServer(conn, snaptun.ServerConfig{
+	tun, err := snaptun.Listen("udp", tunAddr, snaptun.ServerConfig{
 		Identity:   id,
 		Authorizer: registry,
 		Assign:     gw.Assign,
-		OnPacket:   gw.HandlePacket,
+		OnPackets:  gw.HandlePackets,
 		OnRemove:   gw.Remove,
+		Sockets:    cfg.Tunnel.Sockets,
+		ReadBuffer: cfg.Tunnel.ReadBuffer,
 	})
 	if err != nil {
-		_ = conn.Close()
 		return err
 	}
 	defer tun.Close()
@@ -184,6 +181,7 @@ func run(ctx context.Context, cfgPath string) error {
 	}()
 
 	logger.Info("SNAP running", "ia", topo.IA, "tunnel", tun.LocalAddr(),
+		"tunnel_sockets", cfg.Tunnel.Sockets,
 		"public_key", hex.EncodeToString(id.Public[:]), "control", cfg.Control.URL,
 		"gateway", cfg.Gateway.Address, "ports", cfg.Gateway.Ports,
 		"endhost_api", cfg.EndhostAPI.Enabled)
@@ -274,6 +272,7 @@ func newGateway(cfg *config, topo *topology.RWTopology, logger *slog.Logger) (*g
 		},
 		Interfaces: ifs,
 		Logger:     logger,
+		ReadBuffer: cfg.Gateway.ReadBuffer,
 	})
 }
 

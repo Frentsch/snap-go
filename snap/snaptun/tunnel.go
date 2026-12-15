@@ -42,6 +42,8 @@ import (
 
 	"github.com/scionproto/scion/pkg/log"
 	"github.com/scionproto/scion/pkg/private/serrors"
+
+	"github.com/frentsch/snap-go/internal/udpsock"
 )
 
 // Default timers. They follow WireGuard and the Rust SNAP client.
@@ -56,9 +58,15 @@ const (
 	// responder rotates its secret every 120 s.
 	cookieLifetime = 115 * time.Second
 	// receiveQueueLen is the number of received packets that the tunnel
-	// buffers for the reader.
+	// buffers for the reader. More wait in the socket's receive buffer; see
+	// Tunnel.deliver.
 	receiveQueueLen = 256
-	maxDatagram     = 65535
+	// readerTimeout is how long the tunnel waits for the reader when the
+	// receive queue is full before it takes the reader as idle.
+	readerTimeout = 100 * time.Millisecond
+	// receiveBatch is the largest number of messages that the tunnel
+	// receives at once.
+	receiveBatch = 32
 )
 
 const (
@@ -70,18 +78,23 @@ const (
 	// DefaultLinkMTU is the MTU of the link to the data plane that a tunnel
 	// assumes if Config.LinkMTU is zero.
 	DefaultLinkMTU = 1500
+	// DefaultReadBuffer is the receive buffer that tunnels and servers ask
+	// for on their sockets unless configured otherwise: 4 MiB, about 3 ms
+	// at 10 Gbit/s.
+	DefaultReadBuffer = udpsock.DefaultReadBuffer
 	// minLinkMTU is the smallest link MTU that a tunnel accepts: IPv4's
 	// minimum.
 	minLinkMTU = 576
 )
 
 // MTU returns the largest SCION packet that a tunnel carries over a link
-// with the given MTU, or over a link of DefaultLinkMTU if linkMTU is zero.
+// with the given MTU, or over a link of DefaultLinkMTU if linkMTU is zero. It
+// is at most MaxPacket.
 func MTU(linkMTU uint16) uint16 {
 	if linkMTU == 0 {
 		linkMTU = DefaultLinkMTU
 	}
-	return linkMTU - Overhead
+	return min(linkMTU-Overhead, MaxPacket)
 }
 
 var (
@@ -151,21 +164,29 @@ type Config struct {
 	// Timers configures the timing; zero fields take the defaults.
 	Timers Timers
 	// LinkMTU is the MTU of the link to the data plane. The tunnel carries
-	// SCION packets of up to LinkMTU - Overhead bytes. Zero means
-	// DefaultLinkMTU.
+	// SCION packets of up to LinkMTU - Overhead bytes, but at most
+	// MaxPacket. Zero means DefaultLinkMTU.
 	LinkMTU uint16
+	// ReadBuffer is the receive buffer, in bytes, to ask for on the tunnel's
+	// socket. Zero takes DefaultReadBuffer; a negative value
+	// keeps the kernel's default. Linux grants at most net.core.rmem_max
+	// unless the process has CAP_NET_ADMIN.
+	ReadBuffer int
 }
 
 // Tunnel is an established SNAP tunnel. It is safe for concurrent use.
 type Tunnel struct {
 	cfg    Config
 	timers Timers
-	conn   *net.UDPConn
+	conn   *udpsock.Conn
 
 	established chan struct{}
 	done        chan struct{}
 	wg          sync.WaitGroup
-	queue       chan []byte
+	queue       chan received
+	// readerIdle is set while nobody seems to read packets. Only the read
+	// loop uses it.
+	readerIdle bool
 
 	mu           sync.Mutex
 	current      *session
@@ -184,6 +205,20 @@ type Tunnel struct {
 	deadlineCh   chan struct{}
 }
 
+// received is a packet in the receive queue. packet is a part of buf, which
+// goes back to messageBufs once the packet is read.
+type received struct {
+	buf    *messageBuf
+	packet []byte
+}
+
+// read copies the packet to b and recycles its buffer.
+func (r received) read(b []byte) int {
+	n := copy(b, r.packet)
+	messageBufs.Put(r.buf)
+	return n
+}
+
 // Dial performs the handshake with the data plane over conn and returns the
 // established tunnel. The tunnel takes ownership of conn and closes it when
 // it is closed. ctx limits the handshake only.
@@ -198,13 +233,27 @@ func Dial(ctx context.Context, conn *net.UDPConn, cfg Config) (*Tunnel, error) {
 	if cfg.LinkMTU < minLinkMTU {
 		return nil, serrors.New("link MTU too small", "link_mtu", cfg.LinkMTU, "min", minLinkMTU)
 	}
+	if size := udpsock.ReadBufferSize(cfg.ReadBuffer); size > 0 {
+		granted, err := udpsock.SetReadBuffer(conn, size)
+		if err != nil {
+			return nil, err
+		}
+		if granted < size {
+			log.Debug("SNAP tunnel: receive buffer smaller than requested",
+				"requested", size, "granted", granted)
+		}
+	}
+	batchConn, err := udpsock.NewConn(conn)
+	if err != nil {
+		return nil, err
+	}
 	t := &Tunnel{
 		cfg:         cfg,
 		timers:      cfg.Timers.withDefaults(),
-		conn:        conn,
+		conn:        batchConn,
 		established: make(chan struct{}),
 		done:        make(chan struct{}),
-		queue:       make(chan []byte, receiveQueueLen),
+		queue:       make(chan received, receiveQueueLen),
 		deadlineCh:  make(chan struct{}),
 	}
 	t.wg.Add(2)
@@ -256,7 +305,7 @@ func (t *Tunnel) DataPlane() netip.AddrPort {
 
 // Conn returns the UDP socket of the tunnel.
 func (t *Tunnel) Conn() *net.UDPConn {
-	return t.conn
+	return t.conn.UDPConn
 }
 
 // Done is closed when the tunnel closes.
@@ -313,7 +362,10 @@ func (t *Tunnel) WritePacket(p []byte) error {
 	if s == nil || now.Sub(s.created) >= t.timers.RejectAfter {
 		return ErrNoSession
 	}
-	pkt, err := s.seal(p)
+	// p fits into the buffer, because the MTU is at most MaxPacket.
+	buf := messageBufs.Get().(*messageBuf)
+	defer messageBufs.Put(buf)
+	pkt, err := s.appendSealed(buf[:0], p)
 	if err != nil {
 		return err
 	}
@@ -347,11 +399,17 @@ func (t *Tunnel) ReadPacket(b []byte) (int, error) {
 
 		var timer *time.Timer
 		var timeout <-chan time.Time
+		d := time.Until(deadline)
+		if !deadline.IsZero() && d <= 0 {
+			return 0, os.ErrDeadlineExceeded
+		}
+		// Do without the timer if a packet is there.
+		select {
+		case p := <-t.queue:
+			return p.read(b), nil
+		default:
+		}
 		if !deadline.IsZero() {
-			d := time.Until(deadline)
-			if d <= 0 {
-				return 0, os.ErrDeadlineExceeded
-			}
 			timer = time.NewTimer(d)
 			timeout = timer.C
 		}
@@ -372,12 +430,12 @@ func (t *Tunnel) readOnce(
 ) (int, bool, error) {
 	select {
 	case p := <-t.queue:
-		return copy(b, p), false, nil
+		return p.read(b), false, nil
 	case <-t.done:
 		// Deliver what is already queued first.
 		select {
 		case p := <-t.queue:
-			return copy(b, p), false, nil
+			return p.read(b), false, nil
 		default:
 		}
 		t.mu.Lock()
@@ -443,9 +501,14 @@ func (t *Tunnel) startInitiationLocked(now time.Time, newAttempt bool) ([]byte, 
 }
 
 func (t *Tunnel) readLoop() {
-	buf := make([]byte, maxDatagram)
+	// The batch grows while more messages arrive than it takes, so that an
+	// idle tunnel holds a single buffer.
+	bufs := []*messageBuf{messageBufs.Get().(*messageBuf)}
+	msgs := []udpsock.Message{{Buf: bufs[0][:]}}
+	waiting := time.NewTimer(time.Hour)
+	waiting.Stop()
 	for {
-		n, from, err := t.conn.ReadFromUDPAddrPort(buf)
+		n, err := t.conn.ReadBatch(msgs)
 		if err != nil {
 			select {
 			case <-t.done:
@@ -459,27 +522,46 @@ func (t *Tunnel) readLoop() {
 			t.closeWithError(serrors.Wrap("reading from SNAP data plane", err))
 			return
 		}
-		if netip.AddrPortFrom(from.Addr().Unmap(), from.Port()) != t.cfg.DataPlane {
-			continue
+		for i, m := range msgs[:n] {
+			if m.Addr != t.cfg.DataPlane {
+				continue
+			}
+			pkt := m.Buf[:m.N]
+			switch messageType(pkt) {
+			case typeData:
+				plain := t.openData(pkt)
+				if len(plain) == 0 {
+					continue // dropped, or a keepalive
+				}
+				if t.deliver(received{buf: bufs[i], packet: plain}, waiting) {
+					// The buffer is the reader's now.
+					bufs[i] = messageBufs.Get().(*messageBuf)
+					msgs[i].Buf = bufs[i][:]
+				}
+			case typeHandshakeResponse:
+				t.handleResponse(pkt)
+			case typeCookieReply:
+				t.handleCookieReply(pkt)
+			default:
+				log.Debug("SNAP tunnel: ignoring unknown message", "type", messageType(pkt))
+			}
 		}
-		pkt := buf[:n]
-		switch messageType(pkt) {
-		case typeData:
-			t.handleData(pkt)
-		case typeHandshakeResponse:
-			t.handleResponse(pkt)
-		case typeCookieReply:
-			t.handleCookieReply(pkt)
-		default:
-			log.Debug("SNAP tunnel: ignoring unknown message", "type", messageType(pkt))
+		if n == len(msgs) && n < receiveBatch {
+			for range n {
+				buf := messageBufs.Get().(*messageBuf)
+				bufs = append(bufs, buf)
+				msgs = append(msgs, udpsock.Message{Buf: buf[:]})
+			}
 		}
 	}
 }
 
-func (t *Tunnel) handleData(pkt []byte) {
+// openData decrypts a data message in place. It returns nil if the message
+// is to be dropped, and an empty packet for a keepalive.
+func (t *Tunnel) openData(pkt []byte) []byte {
 	hdr, ok := parseDataHeader(pkt)
 	if !ok {
-		return
+		return nil
 	}
 	now := time.Now()
 	t.mu.Lock()
@@ -492,20 +574,52 @@ func (t *Tunnel) handleData(pkt []byte) {
 	}
 	t.mu.Unlock()
 	if s == nil || now.Sub(s.created) >= t.timers.RejectAfter {
-		return
+		return nil
 	}
 	plain, err := s.open(pkt, hdr)
 	if err != nil {
 		log.Debug("SNAP tunnel: dropping data message", "err", err)
-		return
+		return nil
 	}
-	if len(plain) == 0 {
-		return // keepalive
-	}
+	return plain
+}
+
+// deliver puts a packet into the receive queue and reports whether it did.
+//
+// If the queue is full, it waits for the reader, so that further packets
+// queue up in the socket's receive buffer as they do for a plain UDP socket.
+// But the read loop must also get the handshake responses, which come
+// through the same socket, or the session is never renewed. So deliver drops
+// the packet instead while a handshake is going on, and if nobody has read
+// for readerTimeout, for example because the application only sends; then it
+// does not wait again until the queue has space.
+func (t *Tunnel) deliver(p received, waiting *time.Timer) bool {
 	select {
-	case t.queue <- plain:
+	case t.queue <- p:
+		t.readerIdle = false
+		return true
 	default:
-		log.Debug("SNAP tunnel: receive queue full, dropping packet")
+	}
+	if t.readerIdle {
+		return false
+	}
+	t.mu.Lock()
+	handshaking := t.pending != nil
+	t.mu.Unlock()
+	if handshaking {
+		return false
+	}
+	waiting.Reset(readerTimeout)
+	defer waiting.Stop()
+	select {
+	case t.queue <- p:
+		return true
+	case <-waiting.C:
+		log.Debug("SNAP tunnel: receive queue full and nobody reads, dropping packets")
+		t.readerIdle = true
+		return false
+	case <-t.done:
+		return false
 	}
 }
 

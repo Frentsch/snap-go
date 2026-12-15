@@ -81,7 +81,7 @@ func (r *testResponder) stats() (inits, handshakes, keepalives int) {
 }
 
 func (r *testResponder) serve() {
-	buf := make([]byte, maxDatagram)
+	buf := make([]byte, 65535)
 	for {
 		n, from, err := r.conn.ReadFromUDPAddrPort(buf)
 		if err != nil {

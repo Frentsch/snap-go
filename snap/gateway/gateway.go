@@ -49,6 +49,7 @@ import (
 
 	"github.com/scionproto/scion/pkg/addr"
 
+	"github.com/frentsch/snap-go/internal/udpsock"
 	"github.com/frentsch/snap-go/snap/snaptun"
 )
 
@@ -66,10 +67,14 @@ func (r PortRange) Contains(port uint16) bool {
 	return r.First <= port && port <= r.Last
 }
 
-// Writer sends a packet into the tunnel of the client at remote.
+// Writer sends packets into the tunnel of the client at remote.
 // snaptun.Server implements it.
 type Writer interface {
 	WritePacket(remote netip.AddrPort, pkt []byte) error
+	// WritePackets sends packets in order. It returns the number of packets
+	// sent, and the first error if that is not all of them. pkts is only
+	// valid during the call.
+	WritePackets(remote netip.AddrPort, pkts [][]byte) (int, error)
 }
 
 // Config configures a Gateway.
@@ -90,25 +95,37 @@ type Config struct {
 	Interfaces map[uint16]netip.AddrPort
 	// Logger logs dropped packets at debug level. The default discards.
 	Logger *slog.Logger
+	// ReadBuffer is the receive buffer, in bytes, of each tunnel's socket,
+	// on which the packets for the client arrive. Zero takes
+	// snaptun.DefaultReadBuffer; a negative value keeps the kernel's
+	// default.
+	ReadBuffer int
 }
 
 // Gateway connects the tunnels of a snaptun.Server to the SCION network.
-// Use its methods as the server's Assign, OnPacket and OnRemove, and set the
+// Use its methods as the server's Assign, OnPackets and OnRemove, and set the
 // server as the writer.
 type Gateway struct {
 	cfg    Config
 	log    *slog.Logger
 	writer atomic.Pointer[Writer]
 
+	// tunnels holds the tunnel of each port of the range, at the port's
+	// offset from Ports.First. The data path reads it without locks; only
+	// holders of mu change it.
+	tunnels []atomic.Pointer[tunnel]
+
 	mu      sync.Mutex
-	next    uint16 // the next port to try
-	tunnels map[uint16]*tunnel
+	next    uint16       // the next port to try
 	endhost *net.UDPConn // see ListenEndhost
 	// endhostPort is EndhostPort; tests change it.
 	endhostPort uint16
 	closed      bool
 
 	counters Counters
+	// smallBuffer is set once a socket got a smaller receive buffer than
+	// requested, so that it is logged once.
+	smallBuffer atomic.Bool
 }
 
 // Counters count the packets that the gateway forwards and drops.
@@ -124,7 +141,7 @@ type Counters struct {
 
 type tunnel struct {
 	peer snaptun.Peer
-	conn *net.UDPConn
+	conn *udpsock.Conn
 }
 
 // New creates a gateway.
@@ -150,9 +167,17 @@ func New(cfg Config) (*Gateway, error) {
 		cfg:         cfg,
 		log:         cfg.Logger,
 		next:        cfg.Ports.First,
-		tunnels:     map[uint16]*tunnel{},
+		tunnels:     make([]atomic.Pointer[tunnel], int(cfg.Ports.Last-cfg.Ports.First)+1),
 		endhostPort: EndhostPort,
 	}, nil
+}
+
+// tunnel returns the tunnel of a port, or nil.
+func (g *Gateway) tunnel(port uint16) *tunnel {
+	if !g.cfg.Ports.Contains(port) {
+		return nil
+	}
+	return g.tunnels[port-g.cfg.Ports.First].Load()
 }
 
 // SetWriter sets where packets for clients go, usually the snaptun.Server.
@@ -182,35 +207,60 @@ func (g *Gateway) Assign(remote netip.AddrPort, identity snaptun.Key) (netip.Add
 		} else {
 			g.next++
 		}
-		if g.tunnels[port] != nil {
+		if g.tunnel(port) != nil {
 			continue
 		}
 		local := netip.AddrPortFrom(g.cfg.IP, port)
-		conn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(local))
+		udpConn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(local))
 		if err != nil {
 			// The port is taken by another program.
 			continue
+		}
+		g.setReadBuffer(udpConn)
+		conn, err := udpsock.NewConn(udpConn)
+		if err != nil {
+			_ = udpConn.Close()
+			return netip.AddrPort{}, err
 		}
 		t := &tunnel{
 			peer: snaptun.Peer{Remote: remote, Identity: identity, Assigned: local},
 			conn: conn,
 		}
-		g.tunnels[port] = t
+		g.tunnels[port-g.cfg.Ports.First].Store(t)
 		go g.receive(t)
 		return local, nil
 	}
 	return netip.AddrPort{}, errors.New("no free tunnel port")
 }
 
+// setReadBuffer sets the configured receive buffer on a tunnel's socket. A
+// failure is logged; the socket works with the kernel's default.
+func (g *Gateway) setReadBuffer(conn *net.UDPConn) {
+	size := udpsock.ReadBufferSize(g.cfg.ReadBuffer)
+	if size == 0 {
+		return
+	}
+	granted, err := udpsock.SetReadBuffer(conn, size)
+	switch {
+	case err != nil:
+		g.log.Warn("Cannot set the receive buffer of a tunnel socket", "err", err)
+	case granted < size && !g.smallBuffer.Swap(true):
+		g.log.Info("Receive buffer of the tunnel sockets smaller than requested; "+
+			"raise net.core.rmem_max or grant CAP_NET_ADMIN",
+			"requested", size, "granted", granted)
+	}
+}
+
 // Remove closes the socket of a tunnel. It is the server's OnRemove.
 func (g *Gateway) Remove(peer snaptun.Peer) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	t := g.tunnels[peer.Assigned.Port()]
+	port := peer.Assigned.Port()
+	t := g.tunnel(port)
 	if t == nil || t.peer.Remote != peer.Remote {
 		return
 	}
-	delete(g.tunnels, peer.Assigned.Port())
+	g.tunnels[port-g.cfg.Ports.First].Store(nil)
 	_ = t.conn.Close()
 }
 
@@ -222,18 +272,31 @@ func (g *Gateway) Close() error {
 	if g.endhost != nil {
 		_ = g.endhost.Close()
 	}
-	for port, t := range g.tunnels {
-		_ = t.conn.Close()
-		delete(g.tunnels, port)
+	for i := range g.tunnels {
+		if t := g.tunnels[i].Swap(nil); t != nil {
+			_ = t.conn.Close()
+		}
 	}
 	return nil
 }
 
+const (
+	// maxPacket is the largest SCION packet that the gateway hands to a
+	// tunnel. It drops larger ones.
+	maxPacket = snaptun.MaxPacket
+	// receiveBatch is the largest number of packets that the gateway
+	// receives at once for a tunnel.
+	receiveBatch = 32
+)
+
 // receive hands the packets that arrive at a tunnel's socket to the tunnel.
 func (g *Gateway) receive(t *tunnel) {
-	buf := make([]byte, 65535)
+	// The batch grows while more packets arrive than it takes, so that an
+	// idle tunnel holds a single buffer.
+	msgs := []udpsock.Message{{Buf: make([]byte, maxPacket)}}
+	var pkts [][]byte
 	for {
-		n, _, err := t.conn.ReadFromUDPAddrPort(buf)
+		n, err := t.conn.ReadBatch(msgs)
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
@@ -244,46 +307,85 @@ func (g *Gateway) receive(t *tunnel) {
 		if w == nil {
 			continue
 		}
-		if err := (*w).WritePacket(t.peer.Remote, buf[:n]); err != nil {
-			g.counters.DroppedSend.Add(1)
-			g.log.Debug("Dropping packet for client", "client", t.peer.Assigned, "err", err)
-			continue
+		pkts = pkts[:0]
+		for _, m := range msgs[:n] {
+			if m.N > 0 {
+				pkts = append(pkts, m.Buf[:m.N])
+			}
 		}
-		g.counters.ToClients.Add(1)
+		sent, err := (*w).WritePackets(t.peer.Remote, pkts)
+		g.counters.ToClients.Add(uint64(sent))
+		if dropped := n - sent; dropped > 0 {
+			g.counters.DroppedSend.Add(uint64(dropped))
+			g.log.Debug("Dropping packets for client", "client", t.peer.Assigned,
+				"packets", dropped, "err", err)
+		}
+		if n == len(msgs) && n < receiveBatch {
+			for range n {
+				msgs = append(msgs, udpsock.Message{Buf: make([]byte, maxPacket)})
+			}
+		}
 	}
 }
 
-// HandlePacket forwards a packet from a client into the AS. It is the
-// server's OnPacket.
+// forwardBuffers recycles the batches of HandlePackets.
+var forwardBuffers = sync.Pool{New: func() any { return new([]udpsock.Message) }}
+
+// HandlePacket forwards a packet from a client into the AS. It can be the
+// server's OnPacket; HandlePackets forwards several packets with less work.
 func (g *Gateway) HandlePacket(peer snaptun.Peer, pkt []byte) {
-	g.mu.Lock()
-	t := g.tunnels[peer.Assigned.Port()]
-	g.mu.Unlock()
+	g.HandlePackets(peer, [][]byte{pkt})
+}
+
+// HandlePackets forwards packets from a client into the AS, in order. It is
+// the server's OnPackets.
+func (g *Gateway) HandlePackets(peer snaptun.Peer, pkts [][]byte) {
+	t := g.tunnel(peer.Assigned.Port())
 	if t == nil || t.peer.Remote != peer.Remote {
 		return
 	}
+	buf := forwardBuffers.Get().(*[]udpsock.Message)
+	defer forwardBuffers.Put(buf)
+	msgs := (*buf)[:0]
+	for _, pkt := range pkts {
+		if next, ok := g.route(t, pkt); ok {
+			msgs = append(msgs, udpsock.Message{Buf: pkt, Addr: next})
+		}
+	}
+	if len(msgs) == 0 {
+		return
+	}
+	sent, err := t.conn.WriteBatch(msgs)
+	g.counters.FromClients.Add(uint64(sent))
+	if dropped := len(msgs) - sent; dropped > 0 {
+		g.counters.DroppedSend.Add(uint64(dropped))
+		g.log.Debug("Sending packets from client", "client", peer.Assigned,
+			"dropped", dropped, "err", err)
+	}
+	clear(msgs) // do not keep the packets alive
+	*buf = msgs
+}
+
+// route checks a packet from a client and returns its next hop, or false if
+// the packet is dropped.
+func (g *Gateway) route(t *tunnel, pkt []byte) (netip.AddrPort, bool) {
 	p, err := parse(pkt)
 	if err == nil {
-		err = g.check(peer, p)
+		err = g.check(t.peer, p)
 	}
 	if err != nil {
 		g.counters.DroppedPolicy.Add(1)
-		g.log.Debug("Dropping packet from client", "client", peer.Assigned, "err", err)
+		g.log.Debug("Dropping packet from client", "client", t.peer.Assigned, "err", err)
 		g.reject(t, pkt, err)
-		return
+		return netip.AddrPort{}, false
 	}
 	next, err := g.nextHop(p)
 	if err != nil {
 		g.counters.DroppedNoRoute.Add(1)
-		g.log.Debug("Dropping packet from client", "client", peer.Assigned, "err", err)
-		return
+		g.log.Debug("Dropping packet from client", "client", t.peer.Assigned, "err", err)
+		return netip.AddrPort{}, false
 	}
-	if _, err := t.conn.WriteToUDPAddrPort(pkt, next); err != nil {
-		g.counters.DroppedSend.Add(1)
-		g.log.Debug("Sending packet from client", "client", peer.Assigned, "err", err)
-		return
-	}
-	g.counters.FromClients.Add(1)
+	return next, true
 }
 
 // policyError is a packet that the gateway rejects, with the SCMP parameter

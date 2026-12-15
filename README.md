@@ -28,6 +28,7 @@ Working name; meant for the scionproto-contrib organization.
 | `endhost/endhosttest` | A fake endhost API server for tests |
 | `cmd/scion-snap` | `ping`, `showpaths`, `traceroute` and `address` of the `scion` tool, with `--endhost-api` or `--endhost-discovery`, `--underlay` and `--aa` |
 | `cmd/snap-server` | A SNAP: tunnel server, gateway, control plane and optionally the interim endhost API, configured by a TOML file |
+| `internal/udpsock` | UDP sockets for the data path: batches of datagrams without memory allocation (`recvmmsg`, `sendmmsg`), receive buffers beyond `net.core.rmem_max` where permitted, and several sockets on one address (`SO_REUSEPORT`) |
 | `gen/` | Generated protobuf and ConnectRPC code |
 
 ## Use in an application
@@ -55,6 +56,189 @@ MTU to `Select` (`--snap-link-mtu` in `scion-snap`).
 
 Packets towards the host are not covered: a remote sender still uses the
 SCION path MTU, which can be larger than what the tunnel carries.
+
+### Jumbo frames
+
+The tunnel has no MTU of its own: set the link MTU to that of a jumbo link
+(`snap.Config.LinkMTU`, the `linkMTU` of `underlay.Select`,
+`--snap-link-mtu 9000`) and it carries SCION packets of up to the link MTU
+minus 60 bytes, 8940 bytes on a 9000-byte link. The limits are:
+
+- The Go tunnel, server and gateway carry SCION packets of up to 9440 bytes
+  (`snaptun.MaxPacket`), whatever the link MTU, and drop larger ones.
+- snet sends and receives SCION packets of up to 9188 bytes
+  (`common.SupportedMTU`), so a link MTU above 9248 gains nothing.
+- Anapaya's Rust data plane receives and sends datagrams of up to 9216 bytes
+  (`PACKET_BUF_SIZE` in `snap-dataplane`), SCION packets of up to 9184 bytes.
+  Interoperability with jumbo packets is not tested.
+- The connector caps every path's MTU at the tunnel's, not the other way
+  round: the paths must allow jumbo packets too. Their MTU comes from the
+  topologies of the ASes on the path (`mtu` of the AS and of each link;
+  topogen's default is 1472), and the AS's internal network between the
+  gateway and the border routers must carry them.
+- Neither the endhost API (`Snap` has no MTU) nor the SNAP control plane
+  announces the link MTU, so the host has to be configured with it. The Go
+  SNAP does not know a client's link MTU either and sends every packet for a
+  client as it arrives.
+- If the link MTU is set higher than the network path to the SNAP carries,
+  Linux fragments the outer UDP datagrams to the route's MTU (snaptun leaves
+  `IP_MTU_DISCOVER` at the kernel's default). This works on loopback with a
+  1500-byte MTU (`BenchmarkThroughput` in a network namespace), but a lost
+  fragment loses the whole packet, and middleboxes on the Internet often drop
+  fragments. Use jumbo frames only where the link to the SNAP carries them.
+
+## Throughput
+
+The tunnel limits throughput only through CPU: the protocol has no rate limit
+on data (only handshakes are limited, to 51,200 per second before the server
+asks for cookies). On the wire, a tunneled packet is 32 bytes larger than the
+same SCION packet over the UDP underlay (data message header and tag; the
+outer IPv4 and UDP headers are the same), 2.2% of a 1440-byte packet.
+
+`BenchmarkThroughput` measures snet sockets on loopback, either both on the
+UDP underlay (`udp`) or one of them behind a tunnel to an in-process data
+plane, wired as in `snap-server` (`snap-up`: the client sends, `snap-down`:
+it receives):
+
+```sh
+go test ./snap -run '^$' -bench Throughput -benchtime 100000x
+```
+
+Each flow keeps at most 64 packets in flight (`-snapbench.window`; 0 sends as
+fast as possible). The data plane has as many sockets as `snap-server` by
+default (`-snapbench.sockets`), and all SNAP sockets ask for 4 MiB receive
+buffers (`-snapbench.readbuffer`; -1 keeps the kernel's default). On an
+i7-7820X (16 threads), without `CAP_NET_ADMIN` and with
+`net.core.rmem_max` at 208 KiB, SCION payload in Mbit/s (median of five runs
+for UDP and eight for SNAP, loss where there was any):
+
+| Payload | Flows | UDP | SNAP up | SNAP down |
+| --- | --- | --- | --- | --- |
+| 64 B | 1 | 47 | 49 | 52 |
+| 1396 B (1440-byte packets) | 1 | 893 | 896 | 976 |
+| 8896 B (jumbo, 9000-byte link) | 1 | 3500 | 2950 (5.5% loss) | 3740 (1.9% loss) |
+| 64 B | 4 | 148 | 94 | 143 |
+| 1396 B | 4 | 2230 | 1950 (5.0% loss) | 2720 |
+| 8896 B | 4 | 5720 | 5350 (8.6% loss) | 6180 (0.7% loss) |
+
+SNAP can be faster than the UDP underlay here because its receivers take
+several packets per system call, and snet one. What is left is mostly snet's
+own work: 46 to 48 allocations per packet on either underlay. Jumbo packets
+carry three to four times as much as 1440-byte packets, since most of the cost
+is per packet. The numbers compare the CPU cost of the two paths on one
+machine; they depend on the machine and its packet filter, and are not what a
+real link carries.
+
+The loss with jumbo packets comes from the capped receive buffers: 64 of them
+do not fit. With 16 in flight (`-snapbench.window 16`) it is at most 0.5%.
+With four flows on 16 sockets, whether two flows share a socket depends on
+their ports, and the uplink results vary by up to a factor of three between
+runs. For comparisons, `-snapbench.sockets 1` is steadier.
+
+With one socket and the kernel's default buffers (`-snapbench.sockets 1
+-snapbench.readbuffer -1`, as before the data plane had either), SNAP did
+not scale with flows: four flows of 1396-byte packets carried 472 Mbit/s up
+with 63% loss and 725 Mbit/s down, jumbo packets about 1.8 and 2.0 Gbit/s
+with over 60% loss. The data plane received all clients' packets in one
+goroutine, and those it could not take in time overflowed the socket's
+receive buffer (the kernel's `RcvbufErrors` matched the loss). Larger buffers
+alone cut the loss of small packets, but not of large ones: they absorb
+bursts, not a lack of CPU.
+
+### Sockets and receive buffers
+
+The data plane reads several sockets on its address (`snaptun.Listen` with
+`ServerConfig.Sockets`; `tunnel.sockets` in `snap-server`, by default the
+number of CPUs), each in a goroutine of its own. The sockets share the
+address with `SO_REUSEPORT`, and the kernel spreads the clients across them
+by address and port: the packets of one tunnel always arrive on the same
+socket, in order, and the server answers on it. One tunnel therefore gains
+nothing; many tunnels use several cores. Only processes of the same user can
+bind to the address too. Several sockets are supported on Linux only.
+
+Every socket on the data path asks for a 4 MiB receive buffer: the data
+plane's (`ServerConfig.ReadBuffer`, `tunnel.read_buffer`), the gateway's
+tunnel sockets (`gateway.Config.ReadBuffer`, `gateway.read_buffer`), and the
+client's (`snaptun.Config.ReadBuffer`, `snap.Config.ReadBuffer`). -1 keeps the
+kernel's default. Linux grants at most `net.core.rmem_max` (often 208 KiB)
+unless the process has `CAP_NET_ADMIN`, in which case the sockets use
+`SO_RCVBUFFORCE`; the data plane and the gateway log when they got less. To
+give `snap-server` the full buffers, raise the limit:
+
+```sh
+sysctl -w net.core.rmem_max=4194304
+```
+
+or run it with `CAP_NET_ADMIN` (`AmbientCapabilities=CAP_NET_ADMIN` in a
+systemd unit).
+
+### Locking
+
+Data messages take no lock that tunnels share, so the sockets' goroutines do
+not wait for each other:
+
+- The server finds a tunnel in a `sync.Map` and its sessions and socket
+  through an atomic pointer to an immutable snapshot. A handshake or the
+  client's confirmation of a new session replaces the snapshot under the
+  tunnel's own mutex; the server's mutex only orders handshakes, expiry and
+  `Close`. The times of the last packet in each direction are atomics.
+- With an `snaptun.ExpiringAuthorizer`, which `server.Registry` is, the
+  server caches until when a tunnel's identity is authorized and asks again
+  only when that time has passed or the registry's revocation epoch has
+  changed. The registry changes the epoch whenever an identity loses its
+  authorization early: another identity took its token key, or it was
+  registered again with an earlier expiry. A tunnel therefore still stops at
+  the first packet after its registration ends. Other authorizers are asked
+  for every packet, as before.
+- The gateway finds a tunnel's socket in an array indexed by port, with
+  atomic pointers, instead of a map behind its mutex.
+
+`BenchmarkServerDataPath` (in `snap/snaptun`) hands sealed 64-byte data
+messages to the server from 16 goroutines, one tunnel each, without I/O:
+
+```sh
+go test ./snap/snaptun -run '^$' -bench ServerDataPath -benchtime 1000000x
+```
+
+On the machine above, a packet took 478 ns of wall time with the server's
+mutex and the registry's lock on every packet, 134 ns without the mutex, and
+110 ns with the cached authorization as well. Without memory allocation (see
+below), it takes 52 ns. `BenchmarkThroughput` does not show the effect of the
+locking, because its results vary more than that between runs.
+
+### Buffers and batches
+
+- **No allocation per packet.** The tunnel and the server decrypt messages in
+  the buffer that they were received in, and encrypt into recycled buffers.
+- **Batches.** On Linux, the tunnel, the server and the gateway receive with
+  `recvmmsg`, and the server and the gateway send with `sendmmsg`
+  (`internal/udpsock`; `golang.org/x/net` has the same calls, but allocates
+  for every received packet). A batch is what has arrived, at most 64
+  messages, so nothing waits for a batch to fill. The server hands the packets
+  that arrived from a client in a row to `ServerConfig.OnPackets`, and
+  `Server.WritePackets` sends several. The client still sends one packet per
+  system call, because snet hands it one at a time.
+- **Memory.** Each socket of the server holds 64 buffers of 9.25 KiB. The
+  gateway's and the client's sockets start with one and grow to 32 under load.
+- **Waiting for the reader.** The client decrypts into a queue of 256 packets.
+  When it is full, the tunnel stops receiving until the application reads, so
+  that more packets wait in the socket's receive buffer, as with a plain UDP
+  socket. It does not wait during a handshake, or if nobody has read for
+  100 ms; then it drops packets. Otherwise the handshake responses, which come
+  through the same socket, would be stuck, and the session of an application
+  that only sends would end. Decrypting in `ReadPacket` instead of in a
+  goroutine has the same problem.
+
+### Possible improvements
+
+- **UDP segmentation offload (GSO, GRO).** The kernel still handles every
+  datagram of a batch on its own. With `UDP_SEGMENT`, packets of the same
+  size to one client pass through its UDP stack as one; `UDP_GRO` does the
+  same for receiving. The server already encrypts a batch into one piece of
+  memory, as `UDP_SEGMENT` needs it. It does not work for datagrams larger
+  than the route's MTU and needs a fallback.
+- **snet.** It allocates about 46 times per packet and makes one system call
+  for each. Improving that helps both underlays and belongs in scionproto.
 
 ## Tokens and the tunnel identity
 

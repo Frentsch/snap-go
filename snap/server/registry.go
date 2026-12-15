@@ -17,6 +17,7 @@ package server
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/frentsch/snap-go/snap/snaptun"
@@ -32,10 +33,17 @@ import (
 //   - An identity has at most one key: registering it under a new key removes
 //     the old key, and its expiry becomes that of the new registration.
 //   - An identity is authorized until its expiry.
+//
+// It also implements snaptun.ExpiringAuthorizer, so that the tunnel server
+// does not ask for every packet: the revocation epoch changes whenever an
+// identity loses its authorization before its expiry, because another
+// identity took its key or it was registered again with an earlier expiry.
 type Registry struct {
 	mu       sync.RWMutex
 	keys     map[string]snaptun.Key
 	sessions map[snaptun.Key]time.Time // identity → expiry
+	// epoch is the revocation epoch. It changes under mu.
+	epoch atomic.Uint64
 }
 
 // NewRegistry creates an empty registry.
@@ -53,9 +61,12 @@ func (r *Registry) Register(now time.Time, key string, identity snaptun.Key,
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	_, known := r.sessions[identity]
+	oldExpiry, known := r.sessions[identity]
 	if prev, ok := r.keys[key]; ok && prev != identity {
-		delete(r.sessions, prev)
+		if _, ok := r.sessions[prev]; ok {
+			delete(r.sessions, prev)
+			r.epoch.Add(1)
+		}
 	}
 	r.keys[key] = identity
 	for k, id := range r.keys {
@@ -63,7 +74,11 @@ func (r *Registry) Register(now time.Time, key string, identity snaptun.Key,
 			delete(r.keys, k)
 		}
 	}
-	r.sessions[identity] = now.Add(lifetime)
+	expiry := now.Add(lifetime)
+	if known && expiry.Before(oldExpiry) {
+		r.epoch.Add(1)
+	}
+	r.sessions[identity] = expiry
 	return !known
 }
 
@@ -73,6 +88,24 @@ func (r *Registry) Authorized(now time.Time, identity snaptun.Key) bool {
 	defer r.mu.RUnlock()
 	expiry, ok := r.sessions[identity]
 	return ok && expiry.After(now)
+}
+
+// AuthorizedUntil returns the expiry of identity's registration, and false
+// if it is not registered or has expired at now.
+func (r *Registry) AuthorizedUntil(now time.Time, identity snaptun.Key) (time.Time, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	expiry, ok := r.sessions[identity]
+	if !ok || !expiry.After(now) {
+		return time.Time{}, false
+	}
+	return expiry, true
+}
+
+// RevocationEpoch returns the revocation epoch, which changes whenever an
+// identity loses its authorization before its expiry.
+func (r *Registry) RevocationEpoch() uint64 {
+	return r.epoch.Load()
 }
 
 // RemoveExpired removes the registrations that have expired at now. Expired
@@ -114,4 +147,4 @@ func (r *Registry) Len() int {
 	return len(r.sessions)
 }
 
-var _ snaptun.Authorizer = (*Registry)(nil)
+var _ snaptun.ExpiringAuthorizer = (*Registry)(nil)

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -48,6 +49,15 @@ type config struct {
 		// KeyFile holds the server's static x25519 private key as 64 hex
 		// digits; see "snap-server keygen".
 		KeyFile string `toml:"key_file"`
+		// Sockets is the number of sockets on Listen, each read by a
+		// goroutine of its own; the kernel spreads the clients across them
+		// (SO_REUSEPORT). The default is the number of CPUs on Linux and 1
+		// elsewhere, where more is not supported.
+		Sockets int `toml:"sockets"`
+		// ReadBuffer is the receive buffer of each socket in bytes. The
+		// default is 4 MiB; -1 keeps the kernel's default. Without
+		// CAP_NET_ADMIN, Linux grants at most net.core.rmem_max.
+		ReadBuffer int `toml:"read_buffer"`
 	} `toml:"tunnel"`
 
 	Gateway struct {
@@ -61,6 +71,9 @@ type config struct {
 		// which routers deliver to port 30041. The default is true. Turn it
 		// off if another program, such as a dispatcher, answers them there.
 		AnswerSCMP *bool `toml:"answer_scmp"`
+		// ReadBuffer is the receive buffer of each tunnel's socket in the AS,
+		// in bytes, as tunnel.read_buffer.
+		ReadBuffer int `toml:"read_buffer"`
 	} `toml:"gateway"`
 
 	Control struct {
@@ -141,6 +154,15 @@ func (c *config) validate() error {
 	}
 	if c.Tokens.JWKSRefresh == 0 {
 		c.Tokens.JWKSRefresh = duration(10 * time.Minute)
+	}
+	if c.Tunnel.Sockets < 0 {
+		errs = append(errs, errors.New("tunnel.sockets must not be negative"))
+	}
+	if c.Tunnel.Sockets == 0 {
+		c.Tunnel.Sockets = 1
+		if runtime.GOOS == "linux" {
+			c.Tunnel.Sockets = runtime.GOMAXPROCS(0)
+		}
 	}
 	if c.Tunnel.Address == "" {
 		c.Tunnel.Address = c.Tunnel.Listen

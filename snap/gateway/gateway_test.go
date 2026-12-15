@@ -212,6 +212,13 @@ func (w *fakeWriter) WritePacket(remote netip.AddrPort, pkt []byte) error {
 	return nil
 }
 
+func (w *fakeWriter) WritePackets(remote netip.AddrPort, pkts [][]byte) (int, error) {
+	for _, pkt := range pkts {
+		_ = w.WritePacket(remote, pkt)
+	}
+	return len(pkts), nil
+}
+
 func (w *fakeWriter) next(t *testing.T, remote netip.AddrPort) []byte {
 	t.Helper()
 	select {

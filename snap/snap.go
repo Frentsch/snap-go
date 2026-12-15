@@ -209,6 +209,9 @@ type Config struct {
 	// SCION packets of up to LinkMTU - snaptun.Overhead bytes. Zero means
 	// snaptun.DefaultLinkMTU.
 	LinkMTU uint16
+	// ReadBuffer is the receive buffer of the tunnels' sockets; see
+	// snaptun.Config.ReadBuffer.
+	ReadBuffer int
 }
 
 // RenewingTokenSource is a token source whose token is replaced over time,
@@ -257,6 +260,7 @@ type Dialer struct {
 	identity   snaptun.Identity
 	timers     snaptun.Timers
 	linkMTU    uint16
+	readBuffer int
 	tunControl *ControlClient
 
 	cancel context.CancelFunc
@@ -301,6 +305,7 @@ func NewDialer(ctx context.Context, cfg Config) (*Dialer, error) {
 		identity:   id,
 		timers:     cfg.Timers,
 		linkMTU:    cfg.LinkMTU,
+		readBuffer: cfg.ReadBuffer,
 		tunControl: tunControl,
 		done:       make(chan struct{}),
 	}
@@ -418,11 +423,12 @@ func (d *Dialer) DialTunnel(ctx context.Context, local *net.UDPAddr) (*snaptun.T
 		return nil, serrors.Wrap("opening SNAP tunnel socket", err)
 	}
 	tun, err := snaptun.Dial(ctx, conn, snaptun.Config{
-		Identity:  d.identity,
-		ServerKey: d.dataPlane.ServerKey,
-		DataPlane: d.dataPlane.Address,
-		Timers:    d.timers,
-		LinkMTU:   d.linkMTU,
+		Identity:   d.identity,
+		ServerKey:  d.dataPlane.ServerKey,
+		DataPlane:  d.dataPlane.Address,
+		Timers:     d.timers,
+		LinkMTU:    d.linkMTU,
+		ReadBuffer: d.readBuffer,
 	})
 	if err != nil {
 		_ = conn.Close()

@@ -46,7 +46,10 @@ const (
 	cookieReplyLen = 64
 
 	dataHeaderLen = 16
-	aeadTagLen    = 16
+	// dataNonceOff is the offset of the receiver index and the counter, the
+	// last 12 bytes of the data header.
+	dataNonceOff = 4
+	aeadTagLen   = 16
 )
 
 func messageType(pkt []byte) uint32 {

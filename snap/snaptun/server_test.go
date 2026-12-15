@@ -16,8 +16,10 @@ package snaptun
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,6 +27,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/frentsch/snap-go/internal/udpsock"
 )
 
 // allowList is an Authorizer for tests.
@@ -375,4 +379,397 @@ func TestNewServerRequiresAuthorizer(t *testing.T) {
 	defer conn.Close()
 	_, err = NewServer(conn, ServerConfig{Identity: newID(t)})
 	assert.Error(t, err)
+}
+
+// TestServerSockets checks that a server on several sockets carries the
+// packets of many tunnels in both directions, and that the tunnels are
+// spread across the sockets.
+func TestServerSockets(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("several sockets are supported on Linux only")
+	}
+	const sockets, clients = 4, 16
+	id := newID(t)
+	ts := &testServer{packets: make(chan serverPacket, clients), removed: make(chan Peer, clients)}
+	var err error
+	ts.Server, err = Listen("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, ServerConfig{
+		Identity:   newID(t),
+		Authorizer: newAllowList(id),
+		OnPacket: func(peer Peer, pkt []byte) {
+			ts.packets <- serverPacket{peer: peer, pkt: append([]byte(nil), pkt...)}
+		},
+		Sockets: sockets,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ts.Close() })
+	require.Len(t, ts.conns, sockets)
+	for _, c := range ts.conns {
+		assert.Equal(t, ts.LocalAddr(), c.LocalAddr().(*net.UDPAddr).AddrPort())
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tuns := make([]*Tunnel, clients)
+	for i := range tuns {
+		tuns[i], err = dialServer(t, ctx, ts, id, nil, Timers{})
+		require.NoError(t, err)
+	}
+	for i, tun := range tuns {
+		msg := fmt.Sprintf("from client %d", i)
+		require.NoError(t, tun.WritePacket([]byte(msg)))
+		p := receive(t, ts)
+		assert.Equal(t, msg, string(p.pkt))
+		assert.Equal(t, tun.LocalAddr(), p.peer.Remote)
+
+		msg = fmt.Sprintf("to client %d", i)
+		require.NoError(t, ts.WritePacket(tun.LocalAddr(), []byte(msg)))
+		assert.Equal(t, msg, string(readClient(t, tun)))
+	}
+
+	used := map[*udpsock.Conn]bool{}
+	ts.tunnels.Range(func(_, v any) bool {
+		used[v.(*serverTunnel).sessions.Load().conn] = true
+		return true
+	})
+	// All 16 tunnels on one of 4 sockets has a probability of 4^-15.
+	assert.Greater(t, len(used), 1, "tunnels spread across the sockets")
+}
+
+// expiringAuth is an ExpiringAuthorizer for tests that counts the queries.
+type expiringAuth struct {
+	mu      sync.Mutex
+	expiry  map[Key]time.Time
+	epoch   atomic.Uint64
+	queries atomic.Int64
+}
+
+func newExpiringAuth() *expiringAuth {
+	return &expiringAuth{expiry: map[Key]time.Time{}}
+}
+
+func (a *expiringAuth) Authorized(now time.Time, id Key) bool {
+	_, ok := a.AuthorizedUntil(now, id)
+	return ok
+}
+
+func (a *expiringAuth) AuthorizedUntil(now time.Time, id Key) (time.Time, bool) {
+	a.queries.Add(1)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	until, ok := a.expiry[id]
+	return until, ok && now.Before(until)
+}
+
+func (a *expiringAuth) RevocationEpoch() uint64 { return a.epoch.Load() }
+
+// set authorizes id until until; an earlier time than before revokes.
+func (a *expiringAuth) set(id Key, until time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if old, ok := a.expiry[id]; ok && until.Before(old) {
+		a.epoch.Add(1)
+	}
+	a.expiry[id] = until
+}
+
+// exchange sends a packet each way and reports which arrived.
+func exchange(t *testing.T, s *testServer, tun *Tunnel) (up, down bool) {
+	t.Helper()
+	require.NoError(t, tun.WritePacket([]byte("up")))
+	select {
+	case <-s.packets:
+		up = true
+	case <-time.After(200 * time.Millisecond):
+	}
+	if s.WritePacket(tun.LocalAddr(), []byte("down")) == nil {
+		tun.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		_, err := tun.ReadPacket(make([]byte, 100))
+		down = err == nil
+	}
+	return up, down
+}
+
+func TestServerCachesAuthorization(t *testing.T) {
+	id := newID(t)
+	auth := newExpiringAuth()
+	auth.set(id.Public, time.Now().Add(time.Hour))
+	s := startServer(t, auth, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	tun, err := dialServer(t, ctx, s, id, nil, Timers{})
+	require.NoError(t, err)
+
+	before := auth.queries.Load()
+	for range 20 {
+		up, down := exchange(t, s, tun)
+		require.True(t, up)
+		require.True(t, down)
+	}
+	assert.LessOrEqual(t, auth.queries.Load()-before, int64(2),
+		"the server asks once per tunnel, not per packet")
+
+	// A revocation stops the tunnel at once, in both directions.
+	auth.set(id.Public, time.Now())
+	up, down := exchange(t, s, tun)
+	assert.False(t, up)
+	assert.False(t, down)
+}
+
+func TestServerAuthorizationExpires(t *testing.T) {
+	id := newID(t)
+	auth := newExpiringAuth()
+	auth.set(id.Public, time.Now().Add(time.Hour))
+	s := startServer(t, auth, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	tun, err := dialServer(t, ctx, s, id, nil, Timers{})
+	require.NoError(t, err)
+
+	// Shorten the authorization, which the server notices through the
+	// epoch, and let it run out: the cached answer ends with it, without
+	// another revocation.
+	auth.set(id.Public, time.Now().Add(300*time.Millisecond))
+	up, down := exchange(t, s, tun)
+	require.True(t, up)
+	require.True(t, down)
+	time.Sleep(400 * time.Millisecond)
+	up, down = exchange(t, s, tun)
+	assert.False(t, up, "expired")
+	assert.False(t, down, "expired")
+}
+
+// TestServerRekeyUnderTraffic rekeys every 100 ms while packets flow in
+// both directions, so that the race detector sees session changes on the
+// data path.
+func TestServerRekeyUnderTraffic(t *testing.T) {
+	id := newID(t)
+	s := startServer(t, newAllowList(id), func(c *ServerConfig) {
+		c.OnPacket = func(Peer, []byte) {}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	tun, err := dialServer(t, ctx, s, id, nil, Timers{
+		RekeyAfter: 100 * time.Millisecond, RejectAfter: 2 * time.Second,
+		RekeyTimeout: 50 * time.Millisecond,
+	})
+	require.NoError(t, err)
+
+	var received atomic.Int64
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		buf := make([]byte, 100)
+		for {
+			tun.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+			if _, err := tun.ReadPacket(buf); err == nil {
+				received.Add(1)
+			}
+			select {
+			case <-done:
+				return
+			default:
+			}
+		}
+	})
+	for _, send := range []func() error{
+		func() error { return tun.WritePacket([]byte("up")) },
+		func() error { return s.WritePacket(tun.LocalAddr(), []byte("down")) },
+	} {
+		wg.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				_ = send()
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
+	time.Sleep(600 * time.Millisecond)
+	before := received.Load()
+	time.Sleep(200 * time.Millisecond)
+	close(done)
+	wg.Wait()
+	assert.Greater(t, received.Load(), before, "packets still arrive after several rekeys")
+}
+
+// TestServerBatches checks that packets sent and received in batches arrive
+// completely, in order and with the right tunnel.
+func TestServerBatches(t *testing.T) {
+	const clients, count = 3, 150
+	id := newID(t)
+	var mu sync.Mutex
+	got := map[netip.AddrPort][]string{}
+	s := startServer(t, newAllowList(id), func(c *ServerConfig) {
+		c.OnPacket = func(Peer, []byte) { t.Error("OnPacket called although OnPackets is set") }
+		c.OnPackets = func(peer Peer, pkts [][]byte) {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, pkt := range pkts {
+				got[peer.Remote] = append(got[peer.Remote], string(pkt))
+			}
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	want := map[netip.AddrPort][]string{}
+	tuns := make([]*Tunnel, clients)
+	for i := range tuns {
+		var err error
+		tuns[i], err = dialServer(t, ctx, s, id, nil, Timers{})
+		require.NoError(t, err)
+	}
+	for n := range count {
+		for i, tun := range tuns {
+			msg := fmt.Sprintf("client %d packet %d", i, n)
+			want[tun.LocalAddr()] = append(want[tun.LocalAddr()], msg)
+			require.NoError(t, tun.WritePacket([]byte(msg)))
+		}
+	}
+	assert.EventuallyWithT(t, func(t *assert.CollectT) {
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, want, got)
+	}, 2*time.Second, 10*time.Millisecond)
+
+	for remote, msgs := range want {
+		var pkts [][]byte
+		for _, msg := range msgs {
+			pkts = append(pkts, []byte(msg))
+		}
+		sent, err := s.WritePackets(remote, pkts)
+		require.NoError(t, err)
+		assert.Equal(t, count, sent)
+	}
+	for _, tun := range tuns {
+		for _, msg := range want[tun.LocalAddr()] {
+			require.Equal(t, msg, string(readClient(t, tun)))
+		}
+	}
+	_, err := s.WritePackets(netip.MustParseAddrPort("127.0.0.1:1"), [][]byte{{1}, {2}})
+	assert.ErrorIs(t, err, ErrNoTunnel)
+}
+
+// TestMaxPacket checks both ends of the tunnel with the largest packet.
+func TestMaxPacket(t *testing.T) {
+	id := newID(t)
+	s := startServer(t, newAllowList(id), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	tun, err := Dial(ctx, listenLocal(t), Config{Identity: id, ServerKey: s.PublicKey(),
+		DataPlane: s.LocalAddr(), LinkMTU: 65535})
+	require.NoError(t, err)
+	defer tun.Close()
+	require.Equal(t, uint16(MaxPacket), tun.MTU())
+
+	pkt := make([]byte, MaxPacket)
+	for i := range pkt {
+		pkt[i] = byte(i % 251)
+	}
+	require.NoError(t, tun.WritePacket(pkt))
+	assert.Equal(t, pkt, receive(t, s).pkt)
+	require.NoError(t, s.WritePacket(tun.LocalAddr(), pkt))
+	tun.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, MaxPacket+1)
+	n, err := tun.ReadPacket(buf)
+	require.NoError(t, err)
+	assert.Equal(t, pkt, buf[:n])
+	assert.ErrorIs(t, tun.WritePacket(buf), ErrPacketTooBig)
+}
+
+// TestTunnelWaitsForReader checks that packets which do not fit into the
+// receive queue wait in the socket's receive buffer for a slow reader.
+func TestTunnelWaitsForReader(t *testing.T) {
+	const count = receiveQueueLen + 150
+	id := newID(t)
+	s := startServer(t, newAllowList(id), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	tun, err := dialServer(t, ctx, s, id, nil, Timers{})
+	require.NoError(t, err)
+	require.NoError(t, tun.WritePacket([]byte("confirm")))
+	receive(t, s)
+
+	for i := range count {
+		require.NoError(t, s.WritePacket(tun.LocalAddr(), []byte{byte(i >> 8), byte(i)}))
+	}
+	time.Sleep(readerTimeout / 4)
+	for i := range count {
+		require.Equal(t, []byte{byte(i >> 8), byte(i)}, readClient(t, tun), "packet %d", i)
+	}
+}
+
+// TestTunnelRekeysWithoutReader checks that a tunnel whose user does not read
+// renews its session although more packets arrive than the queue takes, and
+// that reading works again afterwards.
+func TestTunnelRekeysWithoutReader(t *testing.T) {
+	id := newID(t)
+	s := startServer(t, newAllowList(id), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	tun, err := dialServer(t, ctx, s, id, nil, Timers{
+		RekeyAfter: 300 * time.Millisecond, RejectAfter: 900 * time.Millisecond,
+		RekeyTimeout: 50 * time.Millisecond,
+	})
+	require.NoError(t, err)
+
+	end := time.Now().Add(2 * time.Second)
+	sent := 0
+	for time.Now().Before(end) {
+		for range 10 {
+			if s.WritePacket(tun.LocalAddr(), []byte("flood")) == nil {
+				sent++
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	require.Greater(t, sent, 4*receiveQueueLen)
+	require.NoError(t, tun.WritePacket([]byte("still up")), "the session was renewed")
+	assert.Equal(t, "still up", string(receive(t, s).pkt))
+
+	for range receiveQueueLen {
+		assert.Equal(t, "flood", string(readClient(t, tun)))
+	}
+	require.Eventually(t, func() bool {
+		return s.WritePacket(tun.LocalAddr(), []byte("after")) == nil
+	}, time.Second, 10*time.Millisecond)
+	for string(readClient(t, tun)) != "after" {
+	}
+}
+
+// TestPacketsDoNotAllocate sends packets through a tunnel in both directions.
+func TestPacketsDoNotAllocate(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("batches are used on Linux only")
+	}
+	if raceEnabled {
+		t.Skip("sync.Pool drops buffers at random under the race detector")
+	}
+	id := newID(t)
+	received := make(chan struct{}, 1)
+	s := startServer(t, &registryLike{expiry: map[Key]time.Time{id.Public: time.Now().Add(time.Hour)}},
+		func(c *ServerConfig) { c.OnPacket = func(Peer, []byte) { received <- struct{}{} } })
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	tun, err := dialServer(t, ctx, s, id, nil, Timers{})
+	require.NoError(t, err)
+	remote := tun.LocalAddr()
+	pkt, buf := make([]byte, 1000), make([]byte, 2000)
+	pkts := [][]byte{pkt, pkt, pkt, pkt}
+	assert.Less(t, testing.AllocsPerRun(500, func() {
+		if err := tun.WritePacket(pkt); err != nil {
+			t.Fatal(err)
+		}
+		<-received
+		if _, err := s.WritePackets(remote, pkts); err != nil {
+			t.Fatal(err)
+		}
+		for range pkts {
+			if _, err := tun.ReadPacket(buf); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}), 1.0)
 }
