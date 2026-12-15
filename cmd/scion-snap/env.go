@@ -172,19 +172,29 @@ func (e *environment) useEndhostAPI() bool {
 // newTokenSource returns the source of the bearer token for the endhost API
 // and the SNAP: the AA with the API key, a fixed token, or nil.
 func (e *environment) newTokenSource(ctx context.Context) (endhost.TokenSource, error) {
+	return newTokenSource(ctx, e.aaURL, e.apiKey, e.endhostToken, e.aaValidity)
+}
+
+// newTokenSource returns an AA token source if apiKey is set, a static token
+// if token is set, and nil otherwise.
+func newTokenSource(
+	ctx context.Context,
+	aaURL, apiKey, token string,
+	validity time.Duration,
+) (endhost.TokenSource, error) {
 	switch {
-	case e.apiKey != "":
-		client, err := aa.NewClient(e.aaURL)
+	case apiKey != "":
+		client, err := aa.NewClient(aaURL)
 		if err != nil {
 			return nil, err
 		}
-		ts, err := aa.NewTokenSource(ctx, client, e.apiKey, aa.WithValidity(e.aaValidity))
+		ts, err := aa.NewTokenSource(ctx, client, apiKey, aa.WithValidity(validity))
 		if err != nil {
 			return nil, err
 		}
 		return ts, nil
-	case e.endhostToken != "":
-		return endhost.StaticToken(e.endhostToken), nil
+	case token != "":
+		return endhost.StaticToken(token), nil
 	default:
 		return nil, nil
 	}

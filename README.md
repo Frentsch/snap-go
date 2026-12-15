@@ -26,7 +26,7 @@ Working name; meant for the scionproto-contrib organization.
 | `endhost` | **Interim** SCION endhost API client (`ListUnderlays`, `ListSegments`) and `endhost.Connector`, a `daemon.Connector` that replaces the daemon |
 | `endhost/server` | **Interim** endhost API server for a SNAP's AS: `ListUnderlays` announces the SNAP, `ListSegments` asks the AS's control service |
 | `endhost/endhosttest` | A fake endhost API server for tests |
-| `cmd/scion-snap` | `ping`, `showpaths`, `traceroute` and `address` of the `scion` tool, with `--endhost-api` or `--endhost-discovery`, `--underlay` and `--aa` |
+| `cmd/scion-snap` | `ping`, `showpaths`, `traceroute` and `address` of the `scion` tool, and `snaps`, which lists the SNAPs of all discovered endhost APIs; with `--endhost-api` or `--endhost-discovery`, `--underlay` and `--aa` |
 | `cmd/snap-server` | A SNAP: tunnel server, gateway, control plane and optionally the interim endhost API, configured by a TOML file |
 | `internal/udpsock` | UDP sockets for the data path: batches of datagrams without memory allocation (`recvmmsg`, `sendmmsg`), receive buffers beyond `net.core.rmem_max` where permitted, and several sockets on one address (`SO_REUSEPORT`) |
 | `gen/` | Generated protobuf and ConnectRPC code |
