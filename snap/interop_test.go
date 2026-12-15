@@ -150,7 +150,7 @@ func TestPocketSCIONInterop(t *testing.T) {
 				Interface: func(uint16) (netip.AddrPort, bool) { return netip.AddrPort{}, false },
 			},
 			SCMPHandler: echoHandler{replies: replies},
-			Underlay:    dialer,
+			Underlay:    snapDialer.(*snap.Dialer),
 		}
 		pconn, err := network.OpenRaw(ctx, nil)
 		require.NoError(t, err)
