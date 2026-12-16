@@ -219,14 +219,18 @@ func newVerifier(cfg *config, logger *slog.Logger) (*server.Verifier, *server.JW
 	error) {
 
 	var vc server.VerifierConfig
+	pemKey, source := []byte(cfg.Tokens.PublicKey), "tokens.public_key"
 	if cfg.Tokens.PublicKeyFile != "" {
-		b, err := os.ReadFile(cfg.Tokens.PublicKeyFile)
-		if err != nil {
+		var err error
+		if pemKey, err = os.ReadFile(cfg.Tokens.PublicKeyFile); err != nil {
 			return nil, nil, err
 		}
-		key, err := server.ParsePublicKeyPEM(b)
+		source = cfg.Tokens.PublicKeyFile
+	}
+	if cfg.Tokens.PublicKey != "" || cfg.Tokens.PublicKeyFile != "" {
+		key, err := server.ParsePublicKeyPEM(pemKey)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", cfg.Tokens.PublicKeyFile, err)
+			return nil, nil, fmt.Errorf("%s: %w", source, err)
 		}
 		vc.StaticKey = ed25519.PublicKey(key)
 	}

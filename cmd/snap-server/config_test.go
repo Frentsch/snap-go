@@ -16,6 +16,7 @@ package main
 
 import (
 	"encoding/hex"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -85,6 +86,18 @@ func TestLoadConfig(t *testing.T) {
 	assert.Equal(t, -1, c.Gateway.ReadBuffer)
 }
 
+// TestSampleConfig checks that the sample configuration in deploy is valid and
+// that its token key parses.
+func TestSampleConfig(t *testing.T) {
+	c, err := loadConfig("../../deploy/snap.toml")
+	require.NoError(t, err)
+	assert.NotEmpty(t, c.Tokens.PublicKey)
+	v, jwks, err := newVerifier(c, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	assert.NotNil(t, v)
+	assert.Nil(t, jwks)
+}
+
 func TestLoadConfigErrors(t *testing.T) {
 	for name, content := range map[string]string{
 		"unknown field":     validConfig + "\nfoo = 1\n",
@@ -94,7 +107,9 @@ func TestLoadConfigErrors(t *testing.T) {
 		"tls cert only":     replace(validConfig, "[tokens]", "tls_cert = \"c.pem\"\n[tokens]"),
 		"missing topology":  replace(validConfig, `topology = "topology.json"`, ""),
 		"bad jwks interval": replace(validConfig, "[tokens]", "[tokens]\njwks_refresh = \"soon\""),
-		"negative sockets":  replace(validConfig, `key_file = "tunnel.key"`, "key_file = \"tunnel.key\"\nsockets = -1"),
+		"two static keys": replace(validConfig, "[tokens]",
+			"[tokens]\npublic_key = \"a\"\npublic_key_file = \"b\""),
+		"negative sockets": replace(validConfig, `key_file = "tunnel.key"`, "key_file = \"tunnel.key\"\nsockets = -1"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := loadConfig(writeConfig(t, content))

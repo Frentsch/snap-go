@@ -1,0 +1,47 @@
+# Sample configuration of snap-server, for deploy/snap-server.service.
+# Change every value marked CHANGE. cmd/snap-server/config.go documents all
+# options.
+
+# The AS's topology.json, from the edge router. It is read at startup only.
+topology = "/etc/snap-server/topology.json"
+log_level = "info"
+
+[tunnel]
+# UDP port for the clients' tunnels. It must not be in gateway.ports.
+listen = "0.0.0.0:40000"
+# CHANGE: the address at which clients reach the tunnel port. It may be a 1:1
+# NAT address of this host.
+address = "192.0.2.10:40000"
+# systemd passes the key on from /etc/snap-server/tunnel.key.
+key_file = "/run/credentials/snap-server.service/tunnel.key"
+
+[gateway]
+# CHANGE: this host's own IP address in the AS. The edge router sends the
+# replies to it, so there must be no NAT in between.
+address = "10.0.0.10"
+# CHANGE: one port per client, inside "dispatched_ports" of topology.json.
+ports = "31000-31999"
+
+[control]
+# TCP port for the SNAP control plane and the endhost API.
+listen = "0.0.0.0:40001"
+# CHANGE: the URL at which clients reach that port. The certificate must be
+# valid for its host name.
+url = "https://snap.example.org:40001"
+# systemd passes both files on from /etc/snap-server.
+tls_cert = "/run/credentials/snap-server.service/tls.crt"
+tls_key = "/run/credentials/snap-server.service/tls.key"
+
+[tokens]
+# Clients need a token signed with the secret key to this public key. The
+# secret key does not belong on this host.
+public_key = """
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAHBNM+IwLKlgnHFGlq2HlhCoWQbNxJuqyvjqE1v1K1sE=
+-----END PUBLIC KEY-----
+"""
+
+[endhost_api]
+# Announces this SNAP to clients and serves path segments from the AS's
+# control service, by default the first one in topology.json.
+enabled = true

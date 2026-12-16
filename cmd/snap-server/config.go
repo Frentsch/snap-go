@@ -90,7 +90,10 @@ type config struct {
 	} `toml:"control"`
 
 	Tokens struct {
-		// PublicKeyFile is a static Ed25519 public key in PEM.
+		// PublicKey is a static Ed25519 public key in PEM. Set this or
+		// PublicKeyFile, not both.
+		PublicKey string `toml:"public_key"`
+		// PublicKeyFile is the file of a static Ed25519 public key in PEM.
 		PublicKeyFile string `toml:"public_key_file"`
 		// JWKSURL is the URL of a JWK set.
 		JWKSURL string `toml:"jwks_url"`
@@ -146,8 +149,13 @@ func (c *config) validate() error {
 	need(c.Gateway.Ports, "gateway.ports")
 	need(c.Control.Listen, "control.listen")
 	need(c.Control.URL, "control.url")
-	if c.Tokens.PublicKeyFile == "" && c.Tokens.JWKSURL == "" {
-		errs = append(errs, errors.New("tokens.public_key_file or tokens.jwks_url is required"))
+	if c.Tokens.PublicKey == "" && c.Tokens.PublicKeyFile == "" && c.Tokens.JWKSURL == "" {
+		errs = append(errs, errors.New(
+			"tokens.public_key, tokens.public_key_file or tokens.jwks_url is required"))
+	}
+	if c.Tokens.PublicKey != "" && c.Tokens.PublicKeyFile != "" {
+		errs = append(errs, errors.New(
+			"tokens.public_key and tokens.public_key_file exclude each other"))
 	}
 	if (c.Control.TLSCert == "") != (c.Control.TLSKey == "") {
 		errs = append(errs, errors.New("control.tls_cert and control.tls_key go together"))
