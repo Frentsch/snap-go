@@ -20,7 +20,7 @@ Working name; meant for the scionproto-contrib organization.
 | `discovery` | Client of Anapaya's endhost API discovery service, and `discovery.Select`, which picks an endhost API from the discovered groups as scion-stack does |
 | `aa` | `aa.TokenSource`: SNAP tokens from the Anapaya AA in exchange for an API key, renewed before they expire |
 | `snap/snaptun` | The WireGuard-format tunnel: handshake, transport, replay window, sessions. `snaptun.Tunnel` is the client; `snaptun.Server` is the responder of a SNAP data plane (first part of the Go SNAP server) |
-| `snap/server` | The SNAP control plane (server side of `SnapControl`): SNAP token verification with a static Ed25519 key and/or a JWKS URL, and the identity registry, which is the tunnel server's authorizer. Follows the Rust SNAP's `snap-control` |
+| `snap/server` | The SNAP control plane (server side of `SnapControl`): SNAP token verification with a static Ed25519 key and/or a JWKS URL, and the identity registry, which is the tunnel server's authorizer and holds the limits of each subscription. Follows the Rust SNAP's `snap-control` |
 | `snap/gateway` | The SNAP data plane gateway: gives each tunnel the SNAP's IP and a port of its own, checks the source address of client packets, and forwards empty, standard and Hummingbird paths into the AS and replies back into the tunnels; answers SCMP echo and traceroute requests to its own address |
 | `underlay` | `underlay.Select`: picks a SNAP or the UDP underlay from what the endhost API reports; with a SNAP, wraps the connector so that its paths lead to the SNAP and fit through the tunnel |
 | `endhost` | **Interim** SCION endhost API client (`ListUnderlays`, `ListSegments`) and `endhost.Connector`, a `daemon.Connector` that replaces the daemon |
@@ -89,9 +89,9 @@ minus 60 bytes, 8940 bytes on a 9000-byte link. The limits are:
 
 ## Throughput
 
-The tunnel limits throughput only through CPU: the protocol has no rate limit
-on data (only handshakes are limited, to 51,200 per second before the server
-asks for cookies). On the wire, a tunneled packet is 32 bytes larger than the
+Without a [rate limit](#limits-per-subscription), the tunnel limits throughput
+only through CPU: the protocol itself has no limit on data (only handshakes are
+limited, to 51,200 per second before the server asks for cookies). On the wire, a tunneled packet is 32 bytes larger than the
 same SCION packet over the UDP underlay (data message header and tag; the
 outer IPv4 and UDP headers are the same), 2.2% of a 1440-byte packet.
 
@@ -183,7 +183,8 @@ not wait for each other:
   tunnel's own mutex; the server's mutex only orders handshakes, expiry and
   `Close`. The times of the last packet in each direction are atomics.
 - With an `snaptun.ExpiringAuthorizer`, which `server.Registry` is, the
-  server caches until when a tunnel's identity is authorized and asks again
+  server caches until when a tunnel's identity is authorized, and its account,
+  and asks again
   only when that time has passed or the registry's revocation epoch has
   changed. The registry changes the epoch whenever an identity loses its
   authorization early: another identity took its token key, or it was
@@ -264,6 +265,84 @@ scion-sdk. Close the dialer to stop the registrations.
 `scion-snap` reads the API key from `SCION_AA_API_KEY` and the AA URL from
 `--aa` or `SCION_AA_URL`, as an alternative to a fixed token in
 `SCION_ENDHOST_TOKEN`.
+
+## Limits per subscription
+
+A subscription (a purchase of SCION access) grants a rate in each direction and
+a number of tunnels. The SNAP enforces them for all tunnels of the subscription
+together, whichever identity or host they belong to, so more tunnels or hosts
+do not get more bandwidth. The rate is a maximum, not a guarantee: the operator
+must not sell more than the SNAP and its links carry.
+
+The token's `pssid` identifies the subscription. Its limits are in an optional
+private claim, so the SNAP needs no customer database, and clients and other
+SNAPs need not know about it:
+
+```json
+"snap_limits": {"up_bps": 5000000, "down_bps": 20000000, "tunnels": 8}
+```
+
+`up_bps` is from the client, `down_bps` to the client, in bit/s; if only one is
+given, it applies to each direction. `snap-server` rejects a token whose claim
+is malformed. For what a token does not set, the configuration has defaults:
+
+```toml
+[limits]
+default_rate_mbps = 10   # the default, in each direction; -1: no limit
+default_tunnels = 32     # the default; -1: no limit
+burst = "1s"             # the default
+min_packet = 256         # the default, in bytes; -1: actual sizes
+```
+
+Tokens of the Anapaya AA have no such claim, so the defaults apply. If one
+Anapaya subscription covers the users of a whole organization, they share its
+limits, and both defaults are probably too low.
+
+With several valid tokens, the limits of the one issued last apply (`iat`,
+version 1 tokens only), so an older token does not undo a change.
+
+- **What counts.** The size of the packets between client and SNAP, including
+  the overhead of the tunnel: the SCION packet plus 60 bytes with IPv4, or 80
+  with IPv6. Every packet that the SNAP forwards counts, Hummingbird packets
+  included. Smaller packets count as `min_packet`, because most of the cost of
+  forwarding is per packet: at 256 bytes, 20 Mbit/s allow 9,766 packets per
+  second. Handshakes do not count.
+- **Bursts.** A subscription that was idle can send what its rate allows in
+  `burst` at once, 2.5 MB at 20 Mbit/s and 1 s. Over a longer time, it gets
+  its rate.
+- **Excess packets are dropped,** not queued, so they add no delay and need no
+  memory. The server drops packets from clients before decrypting them, and
+  packets to clients before encrypting them. Packets that fail to decrypt do
+  not use up the rate, so nobody else can exhaust it from outside the tunnel.
+  Anybody can use up the rate to a client by sending packets to it, however.
+  Keepalives are never dropped.
+- **Tunnels.** Every SCION socket of a client needs a tunnel and a port of the
+  SNAP. Clients do not tell the SNAP when they close a tunnel. At the limit, a
+  new tunnel therefore replaces the one that has been silent for longest, if
+  that is at least 30 s; clients send a keepalive every 10 s. If all tunnels
+  are in use, the SNAP does not answer the handshake. The client repeats it, so
+  its connection takes up to 30 s, or times out.
+- **Identities.** An identity belongs to the subscription that registered it
+  until the registration expires. Another subscription that registers it gets
+  the error `already_exists`.
+
+`Registry.Accounts` returns the current subscriptions with their limits and
+usage: packets and bytes forwarded and dropped in each direction, and refused
+tunnels. `snap-server` does not export them yet, and they start at zero when
+it restarts.
+
+To try it, `snap-token` signs tokens with limits (rates in Mbit/s). Tokens
+without `-subscription` get a random one, each with limits of its own:
+
+```sh
+go run ./internal/cmd/snap-token sign -subscription "$(uuidgen)" -up 5 -down 20 -tunnels 8 token.key 24h
+```
+
+Checking the limits takes no lock. In `BenchmarkServerDataPath`, a packet takes
+about 60 ns with a limit (`up-accounts`) and without one (`up`), and 36 ns if
+the limit drops it. With one subscription on all 16 threads at once, it takes
+about 280 ns, because they all update the same counters; that is still 3.6
+million packets per second.
 
 ## Endhost API discovery
 

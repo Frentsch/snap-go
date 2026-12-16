@@ -138,6 +138,31 @@ func TestControlRegister(t *testing.T) {
 	assert.False(t, env.registry.Authorized(exp.Add(time.Second), ident(1)))
 }
 
+// TestControlRegisterSubscription checks that the subscription and limits of
+// the token reach the registry, and that another subscription cannot take the
+// identity.
+func TestControlRegisterSubscription(t *testing.T) {
+	env := startControl(t, testDataPlane)
+	register := func(pssid string, limits any) error {
+		c := v0Claims(time.Now().Add(time.Hour))
+		c["jti"], c["pssid"], c[server.LimitsClaim] = "jti-"+pssid, pssid, limits
+		client, err := snap.NewControlClient(env.url,
+			snap.WithTokenSource(endhost.StaticToken(env.signer.sign(t, nil, c))))
+		require.NoError(t, err)
+		_, err = client.RegisterIdentity(context.Background(), ident(1))
+		return err
+	}
+	require.NoError(t, register(testPSSID, map[string]any{"up_bps": 5000000, "tunnels": 2}))
+	auth, ok := env.registry.Authorization(time.Now(), ident(1))
+	require.True(t, ok)
+	assert.Equal(t, testPSSID, auth.Account.ID())
+	assert.Equal(t, snaptun.Limits{UpBPS: 5e6, DownBPS: 5e6, Tunnels: 2}, auth.Account.Limits())
+
+	err := register("11111111-0fa9-4360-be74-dbeec7ab4f9a", map[string]any{"up_bps": 1})
+	assert.Equal(t, connect.CodeAlreadyExists, connect.CodeOf(err))
+	assert.Equal(t, uint64(5e6), auth.Account.Limits().UpBPS)
+}
+
 func TestControlUnauthenticated(t *testing.T) {
 	env := startControl(t, testDataPlane)
 	other := newSigner(t)

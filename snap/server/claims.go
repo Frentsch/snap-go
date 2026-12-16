@@ -20,11 +20,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/frentsch/snap-go/snap/snaptun"
 )
+
+// LimitsClaim is the name of the optional claim that holds the limits of the
+// subscription. It is an extension of this server; other SNAPs ignore it. Its
+// value is a JSON object with these optional fields, positive integers:
+//
+//   - up_bps and down_bps are the rates from and to the client in bit/s. If
+//     only one is given, it applies to each direction.
+//   - tunnels is the number of tunnels at a time.
+//
+// The server's defaults apply to what is not given.
+const LimitsClaim = "snap_limits"
 
 // Claims are the claims of a verified SNAP token. Version 0 tokens carry
 // only ID, PSSID and Expiry; version 1 tokens carry all fields.
@@ -36,6 +50,12 @@ type Claims struct {
 	// PSSID is the pseudo SCION subscriber identity: a UUID in version 0,
 	// base64url(0x00 ‖ UUID) in version 1, as in the token.
 	PSSID string
+	// Subscription is the UUID in PSSID, which identifies the subscription
+	// (purchase) that the token was issued for in both versions.
+	Subscription uuid.UUID
+	// Limits are the limits of the subscription, from the optional
+	// LimitsClaim. Zero fields are not in the token.
+	Limits snaptun.Limits
 	// Expiry is the expiration time ("exp").
 	Expiry time.Time
 	// Issuer ("iss"), Audience ("aud"), NotBefore ("nbf") and IssuedAt
@@ -55,18 +75,61 @@ func parseClaims(payload []byte) (Claims, error) {
 	if err := json.Unmarshal(payload, &raw); err != nil {
 		return Claims{}, fmt.Errorf("decoding claims: %w", err)
 	}
-	ver, ok := raw["ver"]
+	parse := parseV0
+	if ver, ok := raw["ver"]; ok {
+		v, err := parseUint(ver)
+		if err != nil {
+			return Claims{}, errors.New("invalid SNAP token: 'ver' claim must be a number")
+		}
+		if v != 1 {
+			return Claims{}, fmt.Errorf("unsupported SNAP token version: %d", v)
+		}
+		parse = parseV1
+	}
+	c, err := parse(raw)
+	if err != nil {
+		return Claims{}, err
+	}
+	if c.Limits, err = limitsClaim(raw); err != nil {
+		return Claims{}, err
+	}
+	return c, nil
+}
+
+// limitsClaim parses LimitsClaim. A malformed claim is an error, so that a
+// mistake of the issuer does not lift a limit.
+func limitsClaim(raw map[string]json.RawMessage) (snaptun.Limits, error) {
+	v, ok := raw[LimitsClaim]
 	if !ok {
-		return parseV0(raw)
+		return snaptun.Limits{}, nil
 	}
-	switch v, err := parseUint(ver); {
-	case err != nil:
-		return Claims{}, errors.New("invalid SNAP token: 'ver' claim must be a number")
-	case v == 1:
-		return parseV1(raw)
-	default:
-		return Claims{}, fmt.Errorf("unsupported SNAP token version: %d", v)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(v, &fields); err != nil || fields == nil {
+		return snaptun.Limits{}, fmt.Errorf("invalid claim %s: not an object", LimitsClaim)
 	}
+	var up, down, tunnels uint64
+	for _, f := range []struct {
+		name string
+		dst  *uint64
+	}{{"up_bps", &up}, {"down_bps", &down}, {"tunnels", &tunnels}} {
+		v, ok := fields[f.name]
+		if !ok {
+			continue
+		}
+		var err error
+		if *f.dst, err = parseUint(v); err != nil || *f.dst == 0 {
+			return snaptun.Limits{}, fmt.Errorf("invalid claim %s: %s is not a positive integer",
+				LimitsClaim, f.name)
+		}
+	}
+	if up == 0 {
+		up = down
+	} else if down == 0 {
+		down = up
+	}
+	return snaptun.Limits{
+		UpBPS: up, DownBPS: down, Tunnels: int(min(tunnels, math.MaxInt32)),
+	}, nil
 }
 
 func parseV0(raw map[string]json.RawMessage) (Claims, error) {
@@ -80,7 +143,7 @@ func parseV0(raw map[string]json.RawMessage) (Claims, error) {
 	if err != nil {
 		return Claims{}, fmt.Errorf("invalid claim pssid: %w", err)
 	}
-	c.PSSID = u.String()
+	c.PSSID, c.Subscription = u.String(), u
 	if c.Expiry, err = timeClaim(raw, "exp"); err != nil {
 		return Claims{}, err
 	}
@@ -118,6 +181,7 @@ func parseV1(raw map[string]json.RawMessage) (Claims, error) {
 	case b[0] != 0:
 		return Claims{}, fmt.Errorf("invalid PSSID version: expected 0, got %d", b[0])
 	}
+	c.Subscription = uuid.UUID(b[1:])
 	return c, nil
 }
 

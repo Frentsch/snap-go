@@ -121,7 +121,7 @@ func run(ctx context.Context, cfgPath string) error {
 				cfg.Gateway.Address, gateway.EndhostPort, err)
 		}
 	}
-	registry := server.NewRegistry()
+	registry := server.NewRegistry(server.WithLimits(cfg.limits()))
 	go registry.RemoveExpiredEvery(ctx, registryCleanup)
 	tunAddr, err := net.ResolveUDPAddr("udp", cfg.Tunnel.Listen)
 	if err != nil {
@@ -196,7 +196,8 @@ func run(ctx context.Context, cfgPath string) error {
 	c := gw.Counters()
 	logger.Info("SNAP stopped", "from_clients", c.FromClients.Load(),
 		"to_clients", c.ToClients.Load(), "dropped_policy", c.DroppedPolicy.Load(),
-		"dropped_no_route", c.DroppedNoRoute.Load(), "dropped_send", c.DroppedSend.Load())
+		"dropped_no_route", c.DroppedNoRoute.Load(), "dropped_send", c.DroppedSend.Load(),
+		"dropped_limit", c.DroppedLimit.Load())
 	return nil
 }
 

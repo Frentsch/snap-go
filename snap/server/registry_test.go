@@ -18,7 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/frentsch/snap-go/snap/server"
 	"github.com/frentsch/snap-go/snap/snaptun"
@@ -30,18 +32,30 @@ func ident(b byte) snaptun.Key {
 	return k
 }
 
+// register registers an identity, always for the same subscription.
+func register(t *testing.T, r *server.Registry, now time.Time, token string,
+	identity snaptun.Key, lifetime time.Duration) bool {
+
+	t.Helper()
+	fresh, err := r.Register(now, server.Registration{
+		TokenID: token, Identity: identity, Lifetime: lifetime,
+	})
+	require.NoError(t, err)
+	return fresh
+}
+
 func TestRegistryRegisterAndExpire(t *testing.T) {
 	r := server.NewRegistry()
 	now := time.Now()
 	assert.False(t, r.Authorized(now, ident(1)))
 
-	assert.True(t, r.Register(now, "jti-1", ident(1), time.Minute))
+	assert.True(t, register(t, r, now, "jti-1", ident(1), time.Minute))
 	assert.True(t, r.Authorized(now, ident(1)))
 	assert.True(t, r.Authorized(now.Add(59*time.Second), ident(1)))
 	assert.False(t, r.Authorized(now.Add(time.Minute), ident(1)))
 
 	// Registering again with a renewed token extends the registration.
-	assert.False(t, r.Register(now.Add(30*time.Second), "jti-2", ident(1), time.Minute))
+	assert.False(t, register(t, r, now.Add(30*time.Second), "jti-2", ident(1), time.Minute))
 	assert.True(t, r.Authorized(now.Add(80*time.Second), ident(1)))
 	assert.Equal(t, 1, r.Len())
 
@@ -49,15 +63,15 @@ func TestRegistryRegisterAndExpire(t *testing.T) {
 	assert.Equal(t, 1, r.Len())
 	r.RemoveExpired(now.Add(90 * time.Second))
 	assert.Equal(t, 0, r.Len())
-	assert.True(t, r.Register(now.Add(90*time.Second), "jti-2", ident(1), time.Minute))
+	assert.True(t, register(t, r, now.Add(90*time.Second), "jti-2", ident(1), time.Minute))
 }
 
 func TestRegistryOneIdentityPerKey(t *testing.T) {
 	r := server.NewRegistry()
 	now := time.Now()
-	r.Register(now, "jti", ident(1), time.Minute)
+	register(t, r, now, "jti", ident(1), time.Minute)
 	// Another identity under the same token replaces the first.
-	assert.True(t, r.Register(now, "jti", ident(2), time.Minute))
+	assert.True(t, register(t, r, now, "jti", ident(2), time.Minute))
 	assert.False(t, r.Authorized(now, ident(1)))
 	assert.True(t, r.Authorized(now, ident(2)))
 	assert.Equal(t, 1, r.Len())
@@ -66,15 +80,15 @@ func TestRegistryOneIdentityPerKey(t *testing.T) {
 func TestRegistryOneKeyPerIdentity(t *testing.T) {
 	r := server.NewRegistry()
 	now := time.Now()
-	r.Register(now, "jti-a", ident(1), time.Minute)
-	r.Register(now, "jti-b", ident(1), time.Minute)
+	register(t, r, now, "jti-a", ident(1), time.Minute)
+	register(t, r, now, "jti-b", ident(1), time.Minute)
 	// jti-a no longer refers to identity 1, so registering identity 2 under
 	// it leaves identity 1 alone.
-	r.Register(now, "jti-a", ident(2), time.Minute)
+	register(t, r, now, "jti-a", ident(2), time.Minute)
 	assert.True(t, r.Authorized(now, ident(1)))
 	assert.True(t, r.Authorized(now, ident(2)))
 	// jti-b still does: identity 3 under jti-b replaces identity 1.
-	r.Register(now, "jti-b", ident(3), time.Minute)
+	register(t, r, now, "jti-b", ident(3), time.Minute)
 	assert.False(t, r.Authorized(now, ident(1)))
 	assert.Equal(t, 2, r.Len())
 }
@@ -82,38 +96,94 @@ func TestRegistryOneKeyPerIdentity(t *testing.T) {
 func TestRegistryRevocationEpoch(t *testing.T) {
 	r := server.NewRegistry()
 	now := time.Now()
-	_, ok := r.AuthorizedUntil(now, ident(1))
+	_, ok := r.Authorization(now, ident(1))
 	assert.False(t, ok)
 
 	epoch := r.RevocationEpoch()
-	r.Register(now, "jti-1", ident(1), time.Minute)
-	until, ok := r.AuthorizedUntil(now, ident(1))
+	register(t, r, now, "jti-1", ident(1), time.Minute)
+	auth, ok := r.Authorization(now, ident(1))
 	assert.True(t, ok)
-	assert.Equal(t, now.Add(time.Minute), until)
-	_, ok = r.AuthorizedUntil(now.Add(time.Minute), ident(1))
+	assert.Equal(t, now.Add(time.Minute), auth.Until)
+	_, ok = r.Authorization(now.Add(time.Minute), ident(1))
 	assert.False(t, ok, "expired")
 	assert.Equal(t, epoch, r.RevocationEpoch(), "a new registration revokes nothing")
 
 	// A renewal extends the registration and revokes nothing.
-	r.Register(now.Add(10*time.Second), "jti-2", ident(1), time.Minute)
+	register(t, r, now.Add(10*time.Second), "jti-2", ident(1), time.Minute)
 	assert.Equal(t, epoch, r.RevocationEpoch())
 
 	// A registration that ends earlier shortens the authorization.
-	r.Register(now.Add(20*time.Second), "jti-3", ident(1), 10*time.Second)
+	register(t, r, now.Add(20*time.Second), "jti-3", ident(1), 10*time.Second)
 	assert.NotEqual(t, epoch, r.RevocationEpoch())
-	until, _ = r.AuthorizedUntil(now.Add(20*time.Second), ident(1))
-	assert.Equal(t, now.Add(30*time.Second), until)
+	auth, _ = r.Authorization(now.Add(20*time.Second), ident(1))
+	assert.Equal(t, now.Add(30*time.Second), auth.Until)
 
 	// Another identity under the key revokes the first.
 	epoch = r.RevocationEpoch()
-	r.Register(now.Add(20*time.Second), "jti-3", ident(2), time.Minute)
+	register(t, r, now.Add(20*time.Second), "jti-3", ident(2), time.Minute)
 	assert.NotEqual(t, epoch, r.RevocationEpoch())
-	_, ok = r.AuthorizedUntil(now.Add(20*time.Second), ident(1))
+	_, ok = r.Authorization(now.Add(20*time.Second), ident(1))
 	assert.False(t, ok)
 
 	// Once removed as expired, a replaced identity revokes nothing.
 	epoch = r.RevocationEpoch()
 	r.RemoveExpired(now.Add(2 * time.Minute))
-	r.Register(now.Add(2*time.Minute), "jti-3", ident(3), time.Minute)
+	register(t, r, now.Add(2*time.Minute), "jti-3", ident(3), time.Minute)
 	assert.Equal(t, epoch, r.RevocationEpoch())
+}
+
+func TestRegistrySubscriptions(t *testing.T) {
+	r := server.NewRegistry(server.WithLimits(server.LimitsConfig{
+		Default: snaptun.Limits{UpBPS: 1000, DownBPS: 2000, Tunnels: 3},
+	}))
+	now := time.Now()
+	subA, subB := uuid.New(), uuid.New()
+	reg := func(sub uuid.UUID, token string, id snaptun.Key, issued time.Time,
+		l snaptun.Limits) error {
+
+		_, err := r.Register(now, server.Registration{
+			TokenID: token, Subscription: sub, Identity: id, Lifetime: time.Minute,
+			IssuedAt: issued, Limits: l,
+		})
+		return err
+	}
+	account := func(id snaptun.Key) *snaptun.Account {
+		auth, ok := r.Authorization(now, id)
+		require.True(t, ok)
+		return auth.Account
+	}
+
+	// The identities of a subscription share an account, with the defaults
+	// where the token has no limit.
+	require.NoError(t, reg(subA, "a1", ident(1), now, snaptun.Limits{}))
+	require.NoError(t, reg(subA, "a2", ident(2), now, snaptun.Limits{UpBPS: 500, DownBPS: 600}))
+	require.NoError(t, reg(subB, "b1", ident(3), now, snaptun.Limits{Tunnels: 9}))
+	assert.Same(t, account(ident(1)), account(ident(2)))
+	assert.NotSame(t, account(ident(1)), account(ident(3)))
+	assert.Equal(t, subA.String(), account(ident(1)).ID())
+	assert.Equal(t, snaptun.Limits{UpBPS: 500, DownBPS: 600, Tunnels: 3},
+		account(ident(1)).Limits())
+	assert.Equal(t, snaptun.Limits{UpBPS: 1000, DownBPS: 2000, Tunnels: 9},
+		account(ident(3)).Limits())
+	assert.Len(t, r.Accounts(), 2)
+
+	// An older token registers, but does not bring its limits back.
+	require.NoError(t, reg(subA, "a0", ident(4), now.Add(-time.Minute),
+		snaptun.Limits{UpBPS: 1e9, DownBPS: 1e9}))
+	assert.Equal(t, uint64(500), account(ident(4)).Limits().UpBPS)
+
+	// Another subscription cannot take an identity over, nor shorten its
+	// registration, until that has expired.
+	epoch := r.RevocationEpoch()
+	require.ErrorIs(t, reg(subB, "b2", ident(1), now, snaptun.Limits{}), server.ErrIdentityTaken)
+	assert.Equal(t, epoch, r.RevocationEpoch())
+	assert.Equal(t, subA.String(), account(ident(1)).ID())
+	now = now.Add(time.Minute)
+	require.NoError(t, reg(subB, "b2", ident(1), now, snaptun.Limits{}))
+	assert.Equal(t, subB.String(), account(ident(1)).ID())
+
+	// The account goes with the last registration.
+	r.RemoveExpired(now)
+	require.Len(t, r.Accounts(), 1)
+	assert.Equal(t, subB.String(), r.Accounts()[0].ID())
 }

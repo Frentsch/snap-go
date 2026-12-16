@@ -32,19 +32,22 @@ import (
 type registryLike struct {
 	mu     sync.RWMutex
 	expiry map[Key]time.Time
-	epoch  atomic.Uint64
+	// accounts are the accounts of identities; the benchmark changes them
+	// while no packets flow.
+	accounts map[Key]*Account
+	epoch    atomic.Uint64
 }
 
 func (r *registryLike) Authorized(now time.Time, id Key) bool {
-	_, ok := r.AuthorizedUntil(now, id)
+	_, ok := r.Authorization(now, id)
 	return ok
 }
 
-func (r *registryLike) AuthorizedUntil(now time.Time, id Key) (time.Time, bool) {
+func (r *registryLike) Authorization(now time.Time, id Key) (Authorization, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	until, ok := r.expiry[id]
-	return until, ok && now.Before(until)
+	return Authorization{Until: until, Account: r.accounts[id]}, ok && now.Before(until)
 }
 
 func (r *registryLike) RevocationEpoch() uint64 { return r.epoch.Load() }
@@ -56,9 +59,14 @@ func (r *registryLike) RevocationEpoch() uint64 { return r.epoch.Load() }
 // to OnPacket). There is no I/O, so locks that the goroutines share show.
 // The client seals each message in the loop, so the time includes one
 // encryption as well. One iteration is one 64-byte packet.
+//
+// In "up", the identities have no account, in "up-accounts" each tunnel has
+// an account of its own with a rate that is never exceeded, and in
+// "up-shared-account" all tunnels have the same one. In "up-dropped", the
+// rate is exceeded.
 func BenchmarkServerDataPath(b *testing.B) {
 	tunnels := runtime.GOMAXPROCS(0)
-	reg := &registryLike{expiry: map[Key]time.Time{}}
+	reg := &registryLike{expiry: map[Key]time.Time{}, accounts: map[Key]*Account{}}
 	var delivered atomic.Int64
 	id, err := NewIdentity()
 	if err != nil {
@@ -78,11 +86,6 @@ func BenchmarkServerDataPath(b *testing.B) {
 	}
 	defer s.Close()
 
-	clientID, err := NewIdentity()
-	if err != nil {
-		b.Fatal(err)
-	}
-	reg.expiry[clientID.Public] = time.Now().Add(time.Hour)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	type client struct {
@@ -90,7 +93,16 @@ func BenchmarkServerDataPath(b *testing.B) {
 		remote netip.AddrPort
 	}
 	clients := make(chan client, tunnels)
+	var ids []Key
 	for range tunnels {
+		clientID, err := NewIdentity()
+		if err != nil {
+			b.Fatal(err)
+		}
+		ids = append(ids, clientID.Public)
+		reg.mu.Lock()
+		reg.expiry[clientID.Public] = time.Now().Add(time.Hour)
+		reg.mu.Unlock()
 		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
 			b.Fatal(err)
@@ -117,7 +129,13 @@ func BenchmarkServerDataPath(b *testing.B) {
 	}
 	payload := make([]byte, 64)
 
-	b.Run("up", func(b *testing.B) {
+	run := func(b *testing.B, drops bool, account func() *Account) {
+		reg.mu.Lock()
+		for _, id := range ids {
+			reg.accounts[id] = account()
+		}
+		reg.mu.Unlock()
+		reg.epoch.Add(1)
 		next := make(chan client, tunnels)
 		for _, c := range all {
 			next <- c
@@ -146,8 +164,24 @@ func BenchmarkServerDataPath(b *testing.B) {
 			}
 		})
 		b.StopTimer()
-		if got := delivered.Load(); got != int64(b.N) {
+		if got := delivered.Load(); !drops && got != int64(b.N) {
 			b.Fatalf("delivered %d of %d packets", got, b.N)
 		}
+	}
+	limited := func(bps uint64) *Account {
+		a := NewAccount("bench", AccountConfig{})
+		a.SetLimits(Limits{UpBPS: bps})
+		return a
+	}
+	b.Run("up", func(b *testing.B) { run(b, false, func() *Account { return nil }) })
+	b.Run("up-accounts", func(b *testing.B) {
+		run(b, false, func() *Account { return limited(1e12) })
+	})
+	b.Run("up-shared-account", func(b *testing.B) {
+		a := limited(1e12)
+		run(b, false, func() *Account { return a })
+	})
+	b.Run("up-dropped", func(b *testing.B) {
+		run(b, true, func() *Account { return limited(1e3) })
 	})
 }

@@ -16,16 +16,24 @@ package server
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/frentsch/snap-go/snap/snaptun"
 )
 
-// Registry holds the registered tunnel identities, each with an expiry. It
-// implements snaptun.Authorizer, so the tunnel server accepts packets only
-// from registered identities. It follows the Rust SNAP's IdentityRegistry:
+// ErrIdentityTaken is returned by Registry.Register if the identity is
+// registered for another subscription.
+var ErrIdentityTaken = errors.New("identity is registered for another subscription")
+
+// Registry holds the registered tunnel identities, each with an expiry and
+// the subscription (purchase) that it was registered for. It implements
+// snaptun.Authorizer, so the tunnel server accepts packets only from
+// registered identities. It follows the Rust SNAP's IdentityRegistry:
 //
 //   - Each registration is stored under a key, the ID of the token it was made
 //     with. A key has at most one identity: registering another identity under
@@ -34,72 +42,183 @@ import (
 //     the old key, and its expiry becomes that of the new registration.
 //   - An identity is authorized until its expiry.
 //
+// Unlike there, an identity belongs to one subscription until its expiry:
+// tokens of another subscription cannot take it over.
+//
 // It also implements snaptun.ExpiringAuthorizer, so that the tunnel server
-// does not ask for every packet: the revocation epoch changes whenever an
-// identity loses its authorization before its expiry, because another
-// identity took its key or it was registered again with an earlier expiry.
+// does not ask for every packet, and so that the identities of a subscription
+// share one snaptun.Account with its limits. The revocation epoch changes
+// whenever an identity loses its authorization before its expiry, because
+// another identity took its key or it was registered again with an earlier
+// expiry.
 type Registry struct {
+	cfg LimitsConfig
+
 	mu       sync.RWMutex
 	keys     map[string]snaptun.Key
-	sessions map[snaptun.Key]time.Time // identity → expiry
+	sessions map[snaptun.Key]session
+	accounts map[uuid.UUID]*account
 	// epoch is the revocation epoch. It changes under mu.
 	epoch atomic.Uint64
 }
 
-// NewRegistry creates an empty registry.
-func NewRegistry() *Registry {
-	return &Registry{
-		keys:     map[string]snaptun.Key{},
-		sessions: map[snaptun.Key]time.Time{},
-	}
+// session is the registration of an identity.
+type session struct {
+	expiry       time.Time
+	subscription uuid.UUID
+	account      *snaptun.Account
 }
 
-// Register registers identity under key until now + lifetime. It reports
-// whether the identity was not registered before.
-func (r *Registry) Register(now time.Time, key string, identity snaptun.Key,
-	lifetime time.Duration) bool {
+// account is the account of a subscription. It exists while the subscription
+// has a registered identity.
+type account struct {
+	*snaptun.Account
+	// issued is when the token was issued that the limits are from.
+	issued time.Time
+}
 
+// LimitsConfig configures the limits of subscriptions.
+type LimitsConfig struct {
+	// Default applies where a token gives no limit. Zero fields mean no
+	// limit.
+	Default snaptun.Limits
+	// Account configures how the traffic is measured.
+	Account snaptun.AccountConfig
+}
+
+// RegistryOption configures a Registry.
+type RegistryOption func(*Registry)
+
+// WithLimits sets the limits of subscriptions. By default, only the limits in
+// tokens apply.
+func WithLimits(cfg LimitsConfig) RegistryOption {
+	return func(r *Registry) { r.cfg = cfg }
+}
+
+// NewRegistry creates an empty registry.
+func NewRegistry(opts ...RegistryOption) *Registry {
+	r := &Registry{
+		keys:     map[string]snaptun.Key{},
+		sessions: map[snaptun.Key]session{},
+		accounts: map[uuid.UUID]*account{},
+	}
+	for _, opt := range opts {
+		opt(r)
+	}
+	return r
+}
+
+// Registration is the registration of an identity with a token.
+type Registration struct {
+	// TokenID is the ID of the token, the key of the registration.
+	TokenID string
+	// Subscription identifies the subscription of the token.
+	Subscription uuid.UUID
+	// Limits are the limits in the token. Zero fields take the defaults.
+	Limits snaptun.Limits
+	// IssuedAt is when the token was issued, or zero if unknown. The limits
+	// of a subscription are those of its latest token, so that an older one
+	// does not undo a change.
+	IssuedAt time.Time
+	// Identity is the identity to register.
+	Identity snaptun.Key
+	// Lifetime is how long the registration lasts.
+	Lifetime time.Duration
+}
+
+// Register registers an identity from now on. It reports whether the identity
+// was not registered before, and fails with ErrIdentityTaken if it is
+// registered for another subscription.
+func (r *Registry) Register(now time.Time, reg Registration) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	oldExpiry, known := r.sessions[identity]
-	if prev, ok := r.keys[key]; ok && prev != identity {
+	old, known := r.sessions[reg.Identity]
+	if known && old.subscription != reg.Subscription && old.expiry.After(now) {
+		return false, ErrIdentityTaken
+	}
+	if prev, ok := r.keys[reg.TokenID]; ok && prev != reg.Identity {
 		if _, ok := r.sessions[prev]; ok {
 			delete(r.sessions, prev)
 			r.epoch.Add(1)
 		}
 	}
-	r.keys[key] = identity
+	r.keys[reg.TokenID] = reg.Identity
 	for k, id := range r.keys {
-		if id == identity && k != key {
+		if id == reg.Identity && k != reg.TokenID {
 			delete(r.keys, k)
 		}
 	}
-	expiry := now.Add(lifetime)
-	if known && expiry.Before(oldExpiry) {
+	s := session{
+		expiry:       now.Add(reg.Lifetime),
+		subscription: reg.Subscription,
+		account:      r.account(reg),
+	}
+	if known && (s.expiry.Before(old.expiry) || s.account != old.account) {
 		r.epoch.Add(1)
 	}
-	r.sessions[identity] = expiry
-	return !known
+	r.sessions[reg.Identity] = s
+	return !known, nil
+}
+
+// account returns the account of the registration's subscription, with the
+// registration's limits unless they are older. The caller holds mu.
+func (r *Registry) account(reg Registration) *snaptun.Account {
+	a, ok := r.accounts[reg.Subscription]
+	if !ok {
+		a = &account{Account: snaptun.NewAccount(reg.Subscription.String(), r.cfg.Account)}
+		r.accounts[reg.Subscription] = a
+	}
+	if ok && reg.IssuedAt.Before(a.issued) {
+		return a.Account
+	}
+	a.issued = reg.IssuedAt
+	l := reg.Limits
+	if l.UpBPS == 0 {
+		l.UpBPS = r.cfg.Default.UpBPS
+	}
+	if l.DownBPS == 0 {
+		l.DownBPS = r.cfg.Default.DownBPS
+	}
+	if l.Tunnels == 0 {
+		l.Tunnels = r.cfg.Default.Tunnels
+	}
+	a.SetLimits(l)
+	return a.Account
 }
 
 // Authorized reports whether identity is registered and not expired at now.
 func (r *Registry) Authorized(now time.Time, identity snaptun.Key) bool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	expiry, ok := r.sessions[identity]
-	return ok && expiry.After(now)
+	_, ok := r.Authorization(now, identity)
+	return ok
 }
 
-// AuthorizedUntil returns the expiry of identity's registration, and false
-// if it is not registered or has expired at now.
-func (r *Registry) AuthorizedUntil(now time.Time, identity snaptun.Key) (time.Time, bool) {
+// Authorization returns the expiry of identity's registration and the account
+// of its subscription, and false if it is not registered or has expired at
+// now.
+func (r *Registry) Authorization(now time.Time, identity snaptun.Key) (snaptun.Authorization,
+	bool) {
+
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	expiry, ok := r.sessions[identity]
-	if !ok || !expiry.After(now) {
-		return time.Time{}, false
+	s, ok := r.sessions[identity]
+	if !ok || !s.expiry.After(now) {
+		return snaptun.Authorization{}, false
 	}
-	return expiry, true
+	return snaptun.Authorization{Until: s.expiry, Account: s.account}, true
+}
+
+// Accounts returns the accounts of the subscriptions that have a registered
+// identity, with their limits and usage. The ID of an account is the
+// subscription's UUID. An account starts anew when its subscription had no
+// registered identity for a while.
+func (r *Registry) Accounts() []*snaptun.Account {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	accounts := make([]*snaptun.Account, 0, len(r.accounts))
+	for _, a := range r.accounts {
+		accounts = append(accounts, a.Account)
+	}
+	return accounts
 }
 
 // RevocationEpoch returns the revocation epoch, which changes whenever an
@@ -113,9 +232,17 @@ func (r *Registry) RevocationEpoch() uint64 {
 func (r *Registry) RemoveExpired(now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for id, expiry := range r.sessions {
-		if !expiry.After(now) {
+	active := map[uuid.UUID]bool{}
+	for id, s := range r.sessions {
+		if s.expiry.After(now) {
+			active[s.subscription] = true
+		} else {
 			delete(r.sessions, id)
+		}
+	}
+	for sub := range r.accounts {
+		if !active[sub] {
+			delete(r.accounts, sub)
 		}
 	}
 	for k, id := range r.keys {

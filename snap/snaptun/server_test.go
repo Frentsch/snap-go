@@ -441,6 +441,8 @@ type expiringAuth struct {
 	expiry  map[Key]time.Time
 	epoch   atomic.Uint64
 	queries atomic.Int64
+	// accounts are the accounts of identities; none by default.
+	accounts map[Key]*Account
 }
 
 func newExpiringAuth() *expiringAuth {
@@ -448,16 +450,16 @@ func newExpiringAuth() *expiringAuth {
 }
 
 func (a *expiringAuth) Authorized(now time.Time, id Key) bool {
-	_, ok := a.AuthorizedUntil(now, id)
+	_, ok := a.Authorization(now, id)
 	return ok
 }
 
-func (a *expiringAuth) AuthorizedUntil(now time.Time, id Key) (time.Time, bool) {
+func (a *expiringAuth) Authorization(now time.Time, id Key) (Authorization, bool) {
 	a.queries.Add(1)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	until, ok := a.expiry[id]
-	return until, ok && now.Before(until)
+	return Authorization{Until: until, Account: a.accounts[id]}, ok && now.Before(until)
 }
 
 func (a *expiringAuth) RevocationEpoch() uint64 { return a.epoch.Load() }

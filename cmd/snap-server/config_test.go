@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/frentsch/snap-go/snap/gateway"
+	"github.com/frentsch/snap-go/snap/server"
 	"github.com/frentsch/snap-go/snap/snaptun"
 )
 
@@ -86,6 +87,31 @@ func TestLoadConfig(t *testing.T) {
 	assert.Equal(t, -1, c.Gateway.ReadBuffer)
 }
 
+func TestLimitsConfig(t *testing.T) {
+	c, err := loadConfig(writeConfig(t, validConfig))
+	require.NoError(t, err)
+	assert.Equal(t, server.LimitsConfig{
+		Default: snaptun.Limits{UpBPS: 10e6, DownBPS: 10e6, Tunnels: 32},
+	}, c.limits())
+
+	c, err = loadConfig(writeConfig(t, validConfig+"[limits]\ndefault_rate_mbps = -1"))
+	require.NoError(t, err)
+	assert.Equal(t, snaptun.Limits{Tunnels: 32}, c.limits().Default)
+
+	c, err = loadConfig(writeConfig(t, validConfig+`
+[limits]
+default_rate_mbps = 2.5
+default_tunnels = -1
+burst = "500ms"
+min_packet = 128
+`))
+	require.NoError(t, err)
+	assert.Equal(t, server.LimitsConfig{
+		Default: snaptun.Limits{UpBPS: 2_500_000, DownBPS: 2_500_000},
+		Account: snaptun.AccountConfig{Burst: 500 * time.Millisecond, MinPacket: 128},
+	}, c.limits())
+}
+
 // TestSampleConfigs checks that the sample configurations in deploy are valid
 // and that their token keys parse.
 func TestSampleConfigs(t *testing.T) {
@@ -117,6 +143,9 @@ func TestLoadConfigErrors(t *testing.T) {
 		"bad jwks interval": replace(validConfig, "[tokens]", "[tokens]\njwks_refresh = \"soon\""),
 		"two static keys": replace(validConfig, "[tokens]",
 			"[tokens]\npublic_key = \"a\"\npublic_key_file = \"b\""),
+		"negative rate":    validConfig + "[limits]\ndefault_rate_mbps = -2",
+		"negative tunnels": validConfig + "[limits]\ndefault_tunnels = -2",
+		"negative burst":   validConfig + "[limits]\nburst = \"-1s\"",
 		"negative sockets": replace(validConfig, `key_file = "tunnel.key"`, "key_file = \"tunnel.key\"\nsockets = -1"),
 	} {
 		t.Run(name, func(t *testing.T) {

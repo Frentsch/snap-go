@@ -48,11 +48,20 @@ const (
 	rateLimitPeriod = time.Second
 	// serverTick is the period of the server's timers.
 	serverTick = 250 * time.Millisecond
+	// idleKeepalives is the number of keepalive periods without a message
+	// from the client after which its tunnel can make room for another one
+	// of the same account. The Go, Rust and Java clients send a keepalive
+	// after 10 s without other messages.
+	idleKeepalives = 3
 )
 
 // ErrNoTunnel is returned by Server.WritePacket if no usable tunnel exists
 // for the address.
 var ErrNoTunnel = errors.New("no usable SNAP tunnel for the address")
+
+// ErrRateLimited is returned by Server.WritePacket if the packet exceeds the
+// rate of the client's account.
+var ErrRateLimited = errors.New("rate limit of the SNAP account exceeded")
 
 // Authorizer decides whether a client identity may use the tunnel. The
 // server asks for every packet, so that a tunnel stops as soon as the
@@ -62,19 +71,30 @@ type Authorizer interface {
 	Authorized(now time.Time, identity Key) bool
 }
 
+// Authorization is the answer of an ExpiringAuthorizer for an identity.
+type Authorization struct {
+	// Until is when the authorization ends.
+	Until time.Time
+	// Account is the account whose limits apply to the identity's tunnels.
+	// Nil means no limits.
+	Account *Account
+}
+
 // ExpiringAuthorizer is an Authorizer that also tells until when an identity
-// is authorized. The server then asks it once per tunnel, and again only
-// when that time has passed or the revocation epoch has changed, instead of
-// for every packet: a tunnel still stops as soon as its authorization ends.
+// is authorized, and its account. The server then asks it once per tunnel,
+// and again only when that time has passed or the revocation epoch has
+// changed, instead of for every packet: a tunnel still stops as soon as its
+// authorization ends.
 type ExpiringAuthorizer interface {
 	Authorizer
-	// AuthorizedUntil returns until when identity is authorized, and false
-	// if it is not authorized at now.
-	AuthorizedUntil(now time.Time, identity Key) (time.Time, bool)
+	// Authorization returns the authorization of identity, and false if it
+	// is not authorized at now.
+	Authorization(now time.Time, identity Key) (Authorization, bool)
 	// RevocationEpoch returns a number that changes whenever an
-	// authorization ends before the time that AuthorizedUntil returned for
-	// it, and before AuthorizedUntil reports the change. It is called for
-	// every packet and must be cheap, such as an atomic load.
+	// authorization ends before the time that Authorization returned for it,
+	// or its account changes, and before Authorization reports the change.
+	// It is called for every packet and must be cheap, such as an atomic
+	// load.
 	RevocationEpoch() uint64
 }
 
@@ -120,7 +140,8 @@ type ServerConfig struct {
 	// packets that arrived from a client in a row, so that they can be
 	// forwarded together. pkts is only valid during the call, too.
 	OnPackets func(peer Peer, pkts [][]byte)
-	// OnRemove is called when a tunnel expires or the server closes. It is
+	// OnRemove is called when a tunnel expires, makes room for another one of
+	// its account, or the server closes. It is
 	// called exactly once for every address that Assign returned, also if
 	// the handshake fails after Assign. It must not call the server.
 	OnRemove func(peer Peer)
@@ -188,6 +209,8 @@ type Server struct {
 	mu        sync.Mutex
 	lastReset time.Time
 	closed    bool
+	// accounts holds the tunnels of each account, by its ID.
+	accounts map[string]map[*serverTunnel]struct{}
 
 	// Counters for tests.
 	cookieReplies atomic.Uint64
@@ -212,6 +235,10 @@ type serverTunnel struct {
 	// The server's mu protects the handshake state.
 	lastTimestamp [12]byte
 	established   time.Time
+	// account is the ID of the account that the tunnel counts for, if
+	// counted is set.
+	account string
+	counted bool
 }
 
 // tunnelSessions are the sessions of a tunnel. They are not changed once
@@ -236,10 +263,10 @@ func (ts *tunnelSessions) find(localIndex uint32) *session {
 }
 
 // authorization is a cached answer of an ExpiringAuthorizer: the identity
-// is authorized until until, unless the revocation epoch is no longer
+// is authorized until Until, unless the revocation epoch is no longer
 // epoch.
 type authorization struct {
-	until time.Time
+	Authorization
 	epoch uint64
 }
 
@@ -313,6 +340,7 @@ func newServer(conns []*net.UDPConn, cfg ServerConfig) (*Server, error) {
 		done:      make(chan struct{}),
 		start:     time.Now(),
 		lastReset: time.Now(),
+		accounts:  map[string]map[*serverTunnel]struct{}{},
 	}
 	s.expiring, _ = cfg.Authorizer.(ExpiringAuthorizer)
 	if _, err := rand.Read(s.cookieSecret[:]); err != nil {
@@ -399,25 +427,94 @@ func (s *Server) sinceStart(now time.Time) int64 {
 	return int64(now.Sub(s.start))
 }
 
-// authorized reports whether the tunnel's identity is authorized at now.
-// With an ExpiringAuthorizer, it asks only when the cached answer has
-// expired or the revocation epoch has changed.
-func (s *Server) authorized(t *serverTunnel, now time.Time) bool {
+// authorization asks the authorizer for the account of an identity and
+// whether it is authorized at now.
+func (s *Server) authorization(now time.Time, identity Key) (Authorization, bool) {
 	if s.expiring == nil {
-		return s.cfg.Authorizer.Authorized(now, t.peer.Identity)
+		return Authorization{}, s.cfg.Authorizer.Authorized(now, identity)
+	}
+	a, ok := s.expiring.Authorization(now, identity)
+	return a, ok && now.Before(a.Until)
+}
+
+// authorized reports whether the tunnel's identity is authorized at now, and
+// returns its account, or nil if it has none. With an ExpiringAuthorizer, it
+// asks only when the cached answer has expired or the revocation epoch has
+// changed.
+func (s *Server) authorized(t *serverTunnel, now time.Time) (*Account, bool) {
+	if s.expiring == nil {
+		return nil, s.cfg.Authorizer.Authorized(now, t.peer.Identity)
 	}
 	// Load the epoch before asking: a revocation after this load changes
 	// the epoch, so that the answer is not used past it.
 	epoch := s.expiring.RevocationEpoch()
-	if a := t.auth.Load(); a != nil && a.epoch == epoch && now.Before(a.until) {
-		return true
+	if a := t.auth.Load(); a != nil && a.epoch == epoch && now.Before(a.Until) {
+		return a.Account, true
 	}
-	until, ok := s.expiring.AuthorizedUntil(now, t.peer.Identity)
-	if !ok || !now.Before(until) {
-		return false
+	a, ok := s.authorization(now, t.peer.Identity)
+	if !ok {
+		return nil, false
 	}
-	t.auth.Store(&authorization{until: until, epoch: epoch})
+	t.auth.Store(&authorization{Authorization: a, epoch: epoch})
+	return a.Account, true
+}
+
+// admit makes room for one more tunnel of the account. If the account has its
+// number of tunnels, it removes those that have been idle for longest:
+// clients do not tell when they close a tunnel, and it would count until it
+// expires. It reports false if there are not enough idle ones. The caller
+// holds mu.
+func (s *Server) admit(a *Account, now time.Time) bool {
+	tunnels := s.accounts[a.ID()]
+	idleSince := s.sinceStart(now.Add(-idleKeepalives * s.cfg.Keepalive))
+	for limit := a.maxTunnels(); len(tunnels) >= limit; {
+		var oldest *serverTunnel
+		for t := range tunnels {
+			if oldest == nil || t.lastReceived.Load() < oldest.lastReceived.Load() {
+				oldest = t
+			}
+		}
+		if oldest.lastReceived.Load() > idleSince {
+			a.refused.Add(1)
+			return false
+		}
+		s.remove(oldest)
+		if s.cfg.OnRemove != nil {
+			s.cfg.OnRemove(oldest.peer)
+		}
+	}
 	return true
+}
+
+// count makes the tunnel count for the account, or for none if a is nil. The
+// caller holds mu.
+func (s *Server) count(t *serverTunnel, a *Account) {
+	s.uncount(t)
+	if a == nil {
+		return
+	}
+	t.account, t.counted = a.ID(), true
+	if s.accounts[t.account] == nil {
+		s.accounts[t.account] = map[*serverTunnel]struct{}{}
+	}
+	s.accounts[t.account][t] = struct{}{}
+}
+
+func (s *Server) uncount(t *serverTunnel) {
+	if !t.counted {
+		return
+	}
+	delete(s.accounts[t.account], t)
+	if len(s.accounts[t.account]) == 0 {
+		delete(s.accounts, t.account)
+	}
+	t.counted = false
+}
+
+// remove deletes the tunnel. The caller holds mu and calls OnRemove.
+func (s *Server) remove(t *serverTunnel) {
+	s.tunnels.Delete(t.peer.Remote)
+	s.uncount(t)
 }
 
 // sendBuffer is the memory for sending packets to a client. sendBuffers
@@ -432,7 +529,8 @@ var sendBuffers = sync.Pool{New: func() any { return new(sendBuffer) }}
 
 // WritePacket sends a SCION packet through the tunnel of the client at
 // remote. It fails with ErrNoTunnel if there is no tunnel, its identity is
-// not authorized, or it has no usable session.
+// not authorized, or it has no usable session, and with ErrRateLimited if the
+// packet exceeds the rate of the client's account.
 func (s *Server) WritePacket(remote netip.AddrPort, pkt []byte) error {
 	b := sendBuffers.Get().(*sendBuffer)
 	defer sendBuffers.Put(b)
@@ -443,8 +541,10 @@ func (s *Server) WritePacket(remote netip.AddrPort, pkt []byte) error {
 }
 
 // WritePackets sends SCION packets through the tunnel of the client at
-// remote, in order. It returns the number of packets sent, and the first
-// error if that is not all of them; the errors are those of WritePacket.
+// remote, in order. It returns the number of packets sent, and an error if
+// that is not all of them; the errors are those of WritePacket. Packets that
+// exceed the account's rate are left out, and later ones that do not are
+// still sent; the error is ErrRateLimited only if there was no other.
 func (s *Server) WritePackets(remote netip.AddrPort, pkts [][]byte) (int, error) {
 	b := sendBuffers.Get().(*sendBuffer)
 	defer sendBuffers.Put(b)
@@ -461,7 +561,8 @@ func (s *Server) writePackets(remote netip.AddrPort, pkts [][]byte, b *sendBuffe
 	if ts == nil || ts.current == nil || now.Sub(ts.current.created) >= s.cfg.RejectAfter {
 		return 0, ErrNoTunnel
 	}
-	if !s.authorized(t, now) {
+	account, ok := s.authorized(t, now)
+	if !ok {
 		return 0, ErrNoTunnel
 	}
 
@@ -475,6 +576,14 @@ func (s *Server) writePackets(remote netip.AddrPort, pkts [][]byte, b *sendBuffe
 	sealed := b.sealed[:0]
 	b.msgs = b.msgs[:0]
 	for _, pkt := range pkts {
+		if account != nil {
+			// Before encrypting, so that dropping costs little.
+			size := wireSize(remote, len(pkt)+dataOverhead)
+			if !account.take(&account.down, now, size) {
+				account.down.drop(size)
+				continue
+			}
+		}
 		start := len(sealed)
 		var err error
 		if sealed, err = ts.current.appendSealed(sealed, pkt); err != nil {
@@ -482,9 +591,15 @@ func (s *Server) writePackets(remote netip.AddrPort, pkts [][]byte, b *sendBuffe
 		}
 		b.msgs = append(b.msgs, udpsock.Message{Buf: sealed[start:], Addr: remote})
 	}
+	if len(b.msgs) == 0 && len(pkts) > 0 {
+		return 0, ErrRateLimited
+	}
 	sent, err := ts.conn.WriteBatch(b.msgs)
 	if sent > 0 {
 		t.lastSent.Store(s.sinceStart(now))
+	}
+	if err == nil && sent < len(pkts) {
+		err = ErrRateLimited
 	}
 	return sent, err
 }
@@ -603,7 +718,8 @@ func (s *Server) handleInit(conn *udpsock.Conn, pkt []byte, from netip.AddrPort)
 		return
 	}
 	now := time.Now()
-	if !s.cfg.Authorizer.Authorized(now, init.peer) {
+	auth, ok := s.authorization(now, init.peer)
+	if !ok {
 		log.Debug("SNAP tunnel server: handshake from unauthorized identity", "remote", from)
 		return
 	}
@@ -615,8 +731,27 @@ func (s *Server) handleInit(conn *udpsock.Conn, pkt []byte, from netip.AddrPort)
 	}
 	t := s.tunnel(from)
 	fresh := t == nil
-	switch {
-	case fresh:
+	if !fresh {
+		if t.peer.Identity != init.peer {
+			// The address belongs to the identity that established the
+			// tunnel until the tunnel expires.
+			log.Debug("SNAP tunnel server: handshake from another identity on a bound address",
+				"remote", from)
+			return
+		}
+		if bytes.Compare(init.timestamp[:], t.lastTimestamp[:]) <= 0 {
+			log.Debug("SNAP tunnel server: replayed handshake initiation", "remote", from)
+			return
+		}
+	}
+	account := auth.Account
+	if account != nil && (fresh || !t.counted || t.account != account.ID()) &&
+		!s.admit(account, now) {
+		log.Debug("SNAP tunnel server: the account has its number of tunnels",
+			"remote", from, "account", account.ID(), "limit", account.Limits().Tunnels)
+		return
+	}
+	if fresh {
 		assigned := from
 		if s.cfg.Assign != nil {
 			// Assign is called under the lock, so that two handshakes from
@@ -627,15 +762,6 @@ func (s *Server) handleInit(conn *udpsock.Conn, pkt []byte, from netip.AddrPort)
 			}
 		}
 		t = &serverTunnel{peer: Peer{Remote: from, Identity: init.peer, Assigned: assigned}}
-	case t.peer.Identity != init.peer:
-		// The address belongs to the identity that established the tunnel
-		// until the tunnel expires.
-		log.Debug("SNAP tunnel server: handshake from another identity on a bound address",
-			"remote", from)
-		return
-	case bytes.Compare(init.timestamp[:], t.lastTimestamp[:]) <= 0:
-		log.Debug("SNAP tunnel server: replayed handshake initiation", "remote", from)
-		return
 	}
 
 	// A new tunnel that fails here is not stored; release its address.
@@ -672,6 +798,7 @@ func (s *Server) handleInit(conn *udpsock.Conn, pkt []byte, from netip.AddrPort)
 	}
 	t.sessions.Store(next)
 	t.mu.Unlock()
+	s.count(t, account)
 	if fresh {
 		s.tunnels.Store(from, t)
 	}
@@ -714,7 +841,17 @@ func (s *Server) openData(pkt []byte, from netip.AddrPort) (*serverTunnel, []byt
 	if sess == nil || now.Sub(sess.created) >= s.cfg.RejectAfter {
 		return nil, nil
 	}
-	if !s.authorized(t, now) {
+	account, ok := s.authorized(t, now)
+	if !ok {
+		return nil, nil
+	}
+	size, keepalive := wireSize(from, len(pkt)), len(pkt) == dataOverhead
+	if account != nil && !keepalive && ts.next != sess && !account.fits(&account.up, now, size) {
+		// Do not spend time on decrypting a packet that the rate does not
+		// allow. This does not count it towards the rate: it may be forged.
+		// The first message of a new session is an exception, because it
+		// confirms the session.
+		account.up.drop(size)
 		return nil, nil
 	}
 	plain, err := sess.open(pkt, hdr)
@@ -724,6 +861,10 @@ func (s *Server) openData(pkt []byte, from netip.AddrPort) (*serverTunnel, []byt
 	t.lastReceived.Store(s.sinceStart(now))
 	if ts.next == sess {
 		t.confirm(sess)
+	}
+	if account != nil && !account.take(&account.up, now, size) && !keepalive {
+		account.up.drop(size)
+		return nil, nil
 	}
 	return t, plain
 }
@@ -771,7 +912,7 @@ func (s *Server) onTick(now time.Time) {
 	s.tunnels.Range(func(k, v any) bool {
 		remote, t := k.(netip.AddrPort), v.(*serverTunnel)
 		if now.Sub(t.established) >= s.cfg.TunnelExpiry {
-			s.tunnels.Delete(remote)
+			s.remove(t)
 			removed = append(removed, t.peer)
 			return true
 		}
@@ -785,6 +926,9 @@ func (s *Server) onTick(now time.Time) {
 			if pkt, err := ts.current.seal(nil); err == nil {
 				keepalives = append(keepalives, keepalive{conn: ts.conn, to: remote, pkt: pkt})
 				t.lastSent.Store(nowNanos)
+				if a := t.auth.Load(); a != nil && a.Account != nil {
+					a.Account.take(&a.Account.down, now, wireSize(remote, len(pkt)))
+				}
 			}
 		}
 		return true

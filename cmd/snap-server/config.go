@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"os"
 	"runtime"
@@ -29,6 +30,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 
 	"github.com/frentsch/snap-go/snap/gateway"
+	"github.com/frentsch/snap-go/snap/server"
 	"github.com/frentsch/snap-go/snap/snaptun"
 )
 
@@ -102,6 +104,25 @@ type config struct {
 		JWKSRefresh duration `toml:"jwks_refresh"`
 	} `toml:"tokens"`
 
+	// Limits apply to each subscription (purchase), which the token's "pssid"
+	// identifies: all tunnels of all its identities together. Tokens can set
+	// the rates and the number of tunnels in their "snap_limits" claim.
+	Limits struct {
+		// DefaultRateMbps is the rate in Mbit/s in each direction for tokens
+		// that set none. The default is 10; -1 means no limit.
+		DefaultRateMbps float64 `toml:"default_rate_mbps"`
+		// DefaultTunnels is the number of tunnels for tokens that set none.
+		// Every SCION socket of a client needs a tunnel. The default is 32;
+		// -1 means no limit.
+		DefaultTunnels int `toml:"default_tunnels"`
+		// Burst is how long an idle subscription can exceed its rate: it can
+		// send what the rate allows in this time at once. The default is 1s.
+		Burst duration `toml:"burst"`
+		// MinPacket is the number of bytes that smaller packets count as. The
+		// default is 256; -1 counts actual sizes.
+		MinPacket int `toml:"min_packet"`
+	} `toml:"limits"`
+
 	EndhostAPI struct {
 		// Enabled serves an interim endhost API (ListUnderlays, ListSegments)
 		// next to the control plane.
@@ -111,6 +132,12 @@ type config struct {
 		ControlService string `toml:"control_service"`
 	} `toml:"endhost_api"`
 }
+
+// Defaults of limits.default_rate_mbps and limits.default_tunnels.
+const (
+	defaultRateMbps = 10
+	defaultTunnels  = 32
+)
 
 // duration is a time.Duration in TOML as a string such as "10m".
 type duration time.Duration
@@ -172,6 +199,22 @@ func (c *config) validate() error {
 			c.Tunnel.Sockets = runtime.GOMAXPROCS(0)
 		}
 	}
+	if c.Limits.DefaultRateMbps == 0 {
+		c.Limits.DefaultRateMbps = defaultRateMbps
+	}
+	if r := c.Limits.DefaultRateMbps; r != -1 && !(r >= 0.001 && r <= 1e6) {
+		errs = append(errs, errors.New("limits.default_rate_mbps must be from 0.001 to 1000000, "+
+			"or -1 for no limit"))
+	}
+	if c.Limits.DefaultTunnels < -1 {
+		errs = append(errs, errors.New("limits.default_tunnels must be positive, or -1 for no limit"))
+	}
+	if c.Limits.DefaultTunnels == 0 {
+		c.Limits.DefaultTunnels = defaultTunnels
+	}
+	if c.Limits.Burst < 0 {
+		errs = append(errs, errors.New("limits.burst must not be negative"))
+	}
 	if c.Tunnel.Address == "" {
 		c.Tunnel.Address = c.Tunnel.Listen
 	}
@@ -187,6 +230,20 @@ func (c *config) validate() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// limits returns the configuration of the registry's limits.
+func (c *config) limits() server.LimitsConfig {
+	rate := uint64(math.Round(max(c.Limits.DefaultRateMbps, 0) * 1e6))
+	return server.LimitsConfig{
+		Default: snaptun.Limits{
+			UpBPS: rate, DownBPS: rate, Tunnels: max(c.Limits.DefaultTunnels, 0),
+		},
+		Account: snaptun.AccountConfig{
+			Burst:     time.Duration(c.Limits.Burst),
+			MinPacket: c.Limits.MinPacket,
+		},
+	}
 }
 
 func parsePorts(s string) (gateway.PortRange, error) {

@@ -72,8 +72,9 @@ func (r PortRange) Contains(port uint16) bool {
 type Writer interface {
 	WritePacket(remote netip.AddrPort, pkt []byte) error
 	// WritePackets sends packets in order. It returns the number of packets
-	// sent, and the first error if that is not all of them. pkts is only
-	// valid during the call.
+	// sent, and an error if that is not all of them:
+	// snaptun.ErrRateLimited if the others exceeded a rate limit. pkts is
+	// only valid during the call.
 	WritePackets(remote netip.AddrPort, pkts [][]byte) (int, error)
 }
 
@@ -133,6 +134,9 @@ type Counters struct {
 	FromClients, ToClients        atomic.Uint64
 	DroppedPolicy, DroppedNoRoute atomic.Uint64
 	DroppedSend                   atomic.Uint64
+	// DroppedLimit counts the packets to clients above the rate of their
+	// account. The tunnel server drops those from clients.
+	DroppedLimit atomic.Uint64
 	// SCMPReplies counts the replies to SCMP echo and traceroute requests
 	// to the gateway's address, DroppedEndhost the other packets at the
 	// endhost port (see ListenEndhost).
@@ -316,9 +320,13 @@ func (g *Gateway) receive(t *tunnel) {
 		sent, err := (*w).WritePackets(t.peer.Remote, pkts)
 		g.counters.ToClients.Add(uint64(sent))
 		if dropped := n - sent; dropped > 0 {
-			g.counters.DroppedSend.Add(uint64(dropped))
-			g.log.Debug("Dropping packets for client", "client", t.peer.Assigned,
-				"packets", dropped, "err", err)
+			if errors.Is(err, snaptun.ErrRateLimited) {
+				g.counters.DroppedLimit.Add(uint64(dropped))
+			} else {
+				g.counters.DroppedSend.Add(uint64(dropped))
+				g.log.Debug("Dropping packets for client", "client", t.peer.Assigned,
+					"packets", dropped, "err", err)
+			}
 		}
 		if n == len(msgs) && n < receiveBatch {
 			for range n {

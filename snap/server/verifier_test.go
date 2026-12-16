@@ -31,10 +31,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/frentsch/snap-go/snap/server"
+	"github.com/frentsch/snap-go/snap/snaptun"
 )
 
 const testPSSID = "ef16640f-0fa9-4360-be74-dbeec7ab4f9a"
@@ -97,7 +99,9 @@ func TestVerifyClaims(t *testing.T) {
 
 	c, err := v.Verify(context.Background(), s.sign(t, nil, v0Claims(exp)))
 	require.NoError(t, err)
-	assert.Equal(t, server.Claims{ID: "jti-v0", PSSID: testPSSID, Expiry: exp}, c)
+	assert.Equal(t, server.Claims{
+		ID: "jti-v0", PSSID: testPSSID, Subscription: uuid.MustParse(testPSSID), Expiry: exp,
+	}, c)
 
 	c, err = v.Verify(context.Background(), s.sign(t, nil, v1Claims(exp)))
 	require.NoError(t, err)
@@ -107,6 +111,47 @@ func TestVerifyClaims(t *testing.T) {
 	assert.Equal(t, "ssr", c.Issuer)
 	assert.Equal(t, "snap", c.Audience)
 	assert.Equal(t, exp, c.Expiry)
+	assert.Equal(t, v1PSSID, base64.RawURLEncoding.EncodeToString(
+		append([]byte{0}, c.Subscription[:]...)))
+	assert.Zero(t, c.Limits)
+}
+
+func TestVerifyLimits(t *testing.T) {
+	s := newSigner(t)
+	v := staticVerifier(t, s)
+	for name, tc := range map[string]struct {
+		claim any
+		want  snaptun.Limits
+		err   bool
+	}{
+		"all": {map[string]any{"up_bps": 5000000, "down_bps": 20000000, "tunnels": 4},
+			snaptun.Limits{UpBPS: 5e6, DownBPS: 20e6, Tunnels: 4}, false},
+		"one rate":      {map[string]any{"up_bps": 7}, snaptun.Limits{UpBPS: 7, DownBPS: 7}, false},
+		"other rate":    {map[string]any{"down_bps": 7}, snaptun.Limits{UpBPS: 7, DownBPS: 7}, false},
+		"tunnels only":  {map[string]any{"tunnels": 2}, snaptun.Limits{Tunnels: 2}, false},
+		"empty":         {map[string]any{}, snaptun.Limits{}, false},
+		"not an object": {claim: "20M", err: true},
+		"null":          {claim: json.RawMessage("null"), err: true},
+		"zero":          {claim: map[string]any{"up_bps": 0}, err: true},
+		"negative":      {claim: map[string]any{"up_bps": -1}, err: true},
+		"string":        {claim: map[string]any{"up_bps": "7"}, err: true},
+		"fraction":      {claim: map[string]any{"tunnels": 1.5}, err: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, claims := range []map[string]any{
+				v0Claims(time.Now().Add(time.Hour)), v1Claims(time.Now().Add(time.Hour)),
+			} {
+				claims[server.LimitsClaim] = tc.claim
+				c, err := v.Verify(context.Background(), s.sign(t, nil, claims))
+				if tc.err {
+					require.ErrorContains(t, err, server.LimitsClaim)
+					continue
+				}
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, c.Limits)
+			}
+		})
+	}
 }
 
 func TestVerifyRejects(t *testing.T) {

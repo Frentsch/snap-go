@@ -220,11 +220,26 @@ func (s *controlService) RegisterSnapTunIdentity(ctx context.Context,
 	}
 	var identity snaptun.Key
 	copy(identity[:], req.Msg.GetInitiatorStaticX25519())
-	if s.cfg.Registry.Register(now, claims.ID, identity, lifetime) {
+	fresh, err := s.cfg.Registry.Register(now, Registration{
+		TokenID:      claims.ID,
+		Subscription: claims.Subscription,
+		Limits:       claims.Limits,
+		IssuedAt:     claims.IssuedAt,
+		Identity:     identity,
+		Lifetime:     lifetime,
+	})
+	if err != nil {
+		s.cfg.Logger.Info("Refused identity", "key", claims.ID,
+			"subscription", claims.Subscription, "err", err)
+		return nil, connect.NewError(connect.CodeAlreadyExists, err)
+	}
+	if fresh {
 		s.cfg.Logger.Info("Registered identity", "key", claims.ID,
+			"subscription", claims.Subscription,
 			"identity", fmt.Sprintf("%x", identity[:4]), "lifetime", lifetime.Round(time.Second))
 	} else {
-		s.cfg.Logger.Info("Re-registered identity", "key", claims.ID)
+		s.cfg.Logger.Info("Re-registered identity", "key", claims.ID,
+			"subscription", claims.Subscription)
 	}
 	return connect.NewResponse(&pb.RegisterSnapTunIdentityResponse{
 		PskShare: make([]byte, snaptun.KeySize),
