@@ -179,7 +179,20 @@ func run(ctx context.Context, cfgPath string) error {
 		// The Rust SNAP times out control plane requests after 30 s.
 		WriteTimeout: 30 * time.Second,
 	}
-	errc := make(chan error, 1)
+	errc := make(chan error, 2)
+	if cfg.Metrics.Listen != "" {
+		// A server of its own, because the metrics are not for clients.
+		ln, err := net.Listen("tcp", cfg.Metrics.Listen)
+		if err != nil {
+			return fmt.Errorf("metrics.listen: %w", err)
+		}
+		metricsServer := &http.Server{
+			Handler:           metricsHandler(registry, gw, tun),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		defer metricsServer.Close()
+		go func() { errc <- metricsServer.Serve(ln) }()
+	}
 	go func() {
 		if cfg.Control.TLSCert != "" {
 			errc <- httpServer.ListenAndServeTLS(cfg.Control.TLSCert, cfg.Control.TLSKey)
@@ -196,7 +209,7 @@ func run(ctx context.Context, cfgPath string) error {
 	select {
 	case <-ctx.Done():
 	case err := <-errc:
-		return fmt.Errorf("control plane server: %w", err)
+		return fmt.Errorf("HTTP server: %w", err)
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -204,8 +217,10 @@ func run(ctx context.Context, cfgPath string) error {
 	c := gw.Counters()
 	logger.Info("SNAP stopped", "from_clients", c.FromClients.Load(),
 		"to_clients", c.ToClients.Load(), "dropped_policy", c.DroppedPolicy.Load(),
-		"dropped_no_route", c.DroppedNoRoute.Load(), "dropped_send", c.DroppedSend.Load(),
-		"dropped_limit", c.DroppedLimit.Load())
+		"dropped_no_route", c.DroppedNoRoute.Load(), "dropped_from_clients", c.DroppedFromClients.Load(),
+		"dropped_to_clients", c.DroppedToClients.Load(),
+		"dropped_rate_from_clients", tun.Counters().DroppedRate.Load(),
+		"dropped_rate_to_clients", c.DroppedLimit.Load())
 	return nil
 }
 

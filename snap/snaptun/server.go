@@ -212,9 +212,71 @@ type Server struct {
 	// accounts holds the tunnels of each account, by its ID.
 	accounts map[string]map[*serverTunnel]struct{}
 
-	// Counters for tests.
-	cookieReplies atomic.Uint64
-	keepalives    atomic.Uint64
+	counters Counters
+	// keepalives counts the keepalives sent, for tests.
+	keepalives atomic.Uint64
+}
+
+// Counters count what a Server does, for all tunnels together. Account has
+// the usage per account.
+type Counters struct {
+	// BytesToClients is the size of the SCION packets that WritePacket and
+	// WritePackets sent.
+	BytesToClients atomic.Uint64
+
+	// DroppedRate counts the packets from clients above the rate of their
+	// account. The caller of WritePacket learns of those to clients.
+	DroppedRate atomic.Uint64
+	// DroppedInvalid counts the data messages without a session or that
+	// cannot be decrypted. Anybody can send them, and clients do after a
+	// restart of the server, until they handshake again.
+	DroppedInvalid atomic.Uint64
+	// DroppedUnauthorized counts the data messages of clients whose identity
+	// is no longer authorized.
+	DroppedUnauthorized atomic.Uint64
+
+	Handshakes HandshakeCounters
+}
+
+// HandshakeCounters count handshake initiations by their result.
+type HandshakeCounters struct {
+	// Accepted handshakes created a tunnel or renewed its session.
+	Accepted atomic.Uint64
+	// Invalid ones are malformed, replayed, or from the address of another
+	// identity's tunnel.
+	Invalid atomic.Uint64
+	// Unauthorized ones are from an identity that is not registered.
+	Unauthorized atomic.Uint64
+	// TunnelLimit counts those of accounts that have their number of
+	// tunnels.
+	TunnelLimit atomic.Uint64
+	// Failed ones failed at the server, usually because ServerConfig.Assign
+	// had no address left.
+	Failed atomic.Uint64
+	// Cookie counts those answered with a cookie, because the server is
+	// under load.
+	Cookie atomic.Uint64
+}
+
+// Counters returns the server's counters.
+func (s *Server) Counters() *Counters {
+	return &s.counters
+}
+
+// TunnelCounts returns the number of tunnels, and that of each account by its
+// ID. A tunnel exists until it expires, also if the client has closed it.
+func (s *Server) TunnelCounts() (total int, accounts map[string]int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tunnels.Range(func(any, any) bool {
+		total++
+		return true
+	})
+	accounts = make(map[string]int, len(s.accounts))
+	for id, tunnels := range s.accounts {
+		accounts[id] = len(tunnels)
+	}
+	return total, accounts
 }
 
 // serverTunnel is the state of one tunnel. peer does not change. The data
@@ -598,6 +660,11 @@ func (s *Server) writePackets(remote netip.AddrPort, pkts [][]byte, b *sendBuffe
 	if sent > 0 {
 		t.lastSent.Store(s.sinceStart(now))
 	}
+	if n := len(b.msgs); n > 0 {
+		// If a few were not sent, which ones is not known: take the average.
+		bytes := len(sealed) - n*dataOverhead
+		s.counters.BytesToClients.Add(uint64(bytes * sent / n))
+	}
 	if err == nil && sent < len(pkts) {
 		err = ErrRateLimited
 	}
@@ -695,8 +762,10 @@ func (s *Server) cookie(addr netip.AddrPort) []byte {
 }
 
 func (s *Server) handleInit(conn *udpsock.Conn, pkt []byte, from netip.AddrPort) {
+	results := &s.counters.Handshakes
 	mac1, ok := verifyInitMAC1(pkt, s.cfg.Identity.Public)
 	if !ok {
+		results.Invalid.Add(1)
 		return
 	}
 	if s.handshakes.Add(1) > s.cfg.HandshakeLimit {
@@ -706,7 +775,7 @@ func (s *Server) handleInit(conn *udpsock.Conn, pkt []byte, from netip.AddrPort)
 			senderIndex := binary.LittleEndian.Uint32(pkt[4:])
 			reply := cookieReplyPacket(senderIndex, cookie, mac1, s.cfg.Identity.Public)
 			if _, err := conn.WriteToUDPAddrPort(reply, from); err == nil {
-				s.cookieReplies.Add(1)
+				results.Cookie.Add(1)
 			}
 			return
 		}
@@ -714,12 +783,14 @@ func (s *Server) handleInit(conn *udpsock.Conn, pkt []byte, from netip.AddrPort)
 
 	init, err := consumeInitiation(s.cfg.Identity, pkt)
 	if err != nil {
+		results.Invalid.Add(1)
 		log.Debug("SNAP tunnel server: invalid handshake initiation", "remote", from, "err", err)
 		return
 	}
 	now := time.Now()
 	auth, ok := s.authorization(now, init.peer)
 	if !ok {
+		results.Unauthorized.Add(1)
 		log.Debug("SNAP tunnel server: handshake from unauthorized identity", "remote", from)
 		return
 	}
@@ -735,11 +806,13 @@ func (s *Server) handleInit(conn *udpsock.Conn, pkt []byte, from netip.AddrPort)
 		if t.peer.Identity != init.peer {
 			// The address belongs to the identity that established the
 			// tunnel until the tunnel expires.
+			results.Invalid.Add(1)
 			log.Debug("SNAP tunnel server: handshake from another identity on a bound address",
 				"remote", from)
 			return
 		}
 		if bytes.Compare(init.timestamp[:], t.lastTimestamp[:]) <= 0 {
+			results.Invalid.Add(1)
 			log.Debug("SNAP tunnel server: replayed handshake initiation", "remote", from)
 			return
 		}
@@ -747,6 +820,7 @@ func (s *Server) handleInit(conn *udpsock.Conn, pkt []byte, from netip.AddrPort)
 	account := auth.Account
 	if account != nil && (fresh || !t.counted || t.account != account.ID()) &&
 		!s.admit(account, now) {
+		results.TunnelLimit.Add(1)
 		log.Debug("SNAP tunnel server: the account has its number of tunnels",
 			"remote", from, "account", account.ID(), "limit", account.Limits().Tunnels)
 		return
@@ -757,6 +831,7 @@ func (s *Server) handleInit(conn *udpsock.Conn, pkt []byte, from netip.AddrPort)
 			// Assign is called under the lock, so that two handshakes from
 			// one address cannot both create a tunnel.
 			if assigned, err = s.cfg.Assign(from, init.peer); err != nil {
+				results.Failed.Add(1)
 				log.Info("SNAP tunnel server: cannot assign address", "remote", from, "err", err)
 				return
 			}
@@ -766,6 +841,7 @@ func (s *Server) handleInit(conn *udpsock.Conn, pkt []byte, from netip.AddrPort)
 
 	// A new tunnel that fails here is not stored; release its address.
 	failed := func() {
+		results.Failed.Add(1)
 		if fresh && s.cfg.Assign != nil && s.cfg.OnRemove != nil {
 			s.cfg.OnRemove(t.peer)
 		}
@@ -802,6 +878,7 @@ func (s *Server) handleInit(conn *udpsock.Conn, pkt []byte, from netip.AddrPort)
 	if fresh {
 		s.tunnels.Store(from, t)
 	}
+	results.Accepted.Add(1)
 }
 
 // newIndex returns a random session index that no session of the tunnel
@@ -826,23 +903,28 @@ func newIndex(t *serverTunnel) (uint32, error) {
 func (s *Server) openData(pkt []byte, from netip.AddrPort) (*serverTunnel, []byte) {
 	hdr, ok := parseDataHeader(pkt)
 	if !ok {
+		s.counters.DroppedInvalid.Add(1)
 		return nil, nil
 	}
 	now := time.Now()
 	t := s.tunnel(from)
 	if t == nil {
+		s.counters.DroppedInvalid.Add(1)
 		return nil, nil
 	}
 	ts := t.sessions.Load()
 	if ts == nil {
+		s.counters.DroppedInvalid.Add(1)
 		return nil, nil
 	}
 	sess := ts.find(hdr.receiverIndex)
 	if sess == nil || now.Sub(sess.created) >= s.cfg.RejectAfter {
+		s.counters.DroppedInvalid.Add(1)
 		return nil, nil
 	}
 	account, ok := s.authorized(t, now)
 	if !ok {
+		s.counters.DroppedUnauthorized.Add(1)
 		return nil, nil
 	}
 	size, keepalive := wireSize(from, len(pkt)), len(pkt) == dataOverhead
@@ -852,10 +934,12 @@ func (s *Server) openData(pkt []byte, from netip.AddrPort) (*serverTunnel, []byt
 		// The first message of a new session is an exception, because it
 		// confirms the session.
 		account.up.drop(size)
+		s.counters.DroppedRate.Add(1)
 		return nil, nil
 	}
 	plain, err := sess.open(pkt, hdr)
 	if err != nil {
+		s.counters.DroppedInvalid.Add(1)
 		return nil, nil
 	}
 	t.lastReceived.Store(s.sinceStart(now))
@@ -864,6 +948,7 @@ func (s *Server) openData(pkt []byte, from netip.AddrPort) (*serverTunnel, []byt
 	}
 	if account != nil && !account.take(&account.up, now, size) && !keepalive {
 		account.up.drop(size)
+		s.counters.DroppedRate.Add(1)
 		return nil, nil
 	}
 	return t, plain

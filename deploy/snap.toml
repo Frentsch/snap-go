@@ -47,6 +47,11 @@ MCowBQYDK2VwAyEAHBNM+IwLKlgnHFGlq2HlhCoWQbNxJuqyvjqE1v1K1sE=
 -----END PUBLIC KEY-----
 """
 
+[metrics]
+# Prometheus metrics at http://127.0.0.1:40002/metrics, with the usage of each
+# subscription. There is no access control: do not listen on a public address.
+listen = "127.0.0.1:40002"
+
 [endhost_api]
 # Announces this SNAP to clients and serves path segments from the AS's
 # control service, by default the first one in topology.json.

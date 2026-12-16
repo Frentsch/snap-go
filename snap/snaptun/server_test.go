@@ -319,7 +319,7 @@ func TestServerCookieUnderLoad(t *testing.T) {
 	defer cancel()
 	tun, err := dialServer(t, ctx, s, id, nil, Timers{})
 	require.NoError(t, err)
-	assert.Equal(t, uint64(1), s.cookieReplies.Load())
+	assert.Equal(t, uint64(1), s.Counters().Handshakes.Cookie.Load())
 	require.NoError(t, tun.WritePacket([]byte("with cookie")))
 	assert.Equal(t, "with cookie", string(receive(t, s).pkt))
 }

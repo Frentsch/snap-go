@@ -128,6 +128,14 @@ type config struct {
 		MinPacket int `toml:"min_packet"`
 	} `toml:"limits"`
 
+	Metrics struct {
+		// Listen is the TCP address of an HTTP server with Prometheus metrics
+		// at /metrics. They include the usage of each subscription, and the
+		// server asks for no token: use an address that only the operator can
+		// reach. The default is no metrics.
+		Listen string `toml:"listen"`
+	} `toml:"metrics"`
+
 	EndhostAPI struct {
 		// Enabled serves an interim endhost API (ListUnderlays, ListSegments)
 		// next to the control plane.

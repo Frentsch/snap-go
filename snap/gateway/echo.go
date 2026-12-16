@@ -77,7 +77,7 @@ func (g *Gateway) serveEndhost(conn *net.UDPConn) {
 			continue
 		}
 		if _, err := conn.WriteToUDPAddrPort(reply, from); err != nil {
-			g.counters.DroppedSend.Add(1)
+			g.counters.DroppedEndhost.Add(1)
 			g.log.Debug("Sending SCMP reply", "to", from, "err", err)
 			continue
 		}

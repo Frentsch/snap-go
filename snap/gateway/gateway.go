@@ -68,6 +68,11 @@ func (r PortRange) Contains(port uint16) bool {
 	return r.First <= port && port <= r.Last
 }
 
+// Size returns the number of ports in the range.
+func (r PortRange) Size() int {
+	return int(r.Last) - int(r.First) + 1
+}
+
 // Writer sends packets into the tunnel of the client at remote.
 // snaptun.Server implements it.
 type Writer interface {
@@ -136,15 +141,21 @@ type Gateway struct {
 
 // Counters count the packets that the gateway forwards and drops.
 type Counters struct {
-	FromClients, ToClients        atomic.Uint64
+	FromClients, ToClients atomic.Uint64
+	// BytesFromClients is the size of the SCION packets in FromClients.
+	BytesFromClients atomic.Uint64
+	// DroppedPolicy and DroppedNoRoute count packets from clients.
 	DroppedPolicy, DroppedNoRoute atomic.Uint64
-	DroppedSend                   atomic.Uint64
+	// DroppedFromClients and DroppedToClients count the packets that could
+	// not be sent into the AS, and through a tunnel: the socket refused them,
+	// or the client has no usable tunnel.
+	DroppedFromClients, DroppedToClients atomic.Uint64
 	// DroppedLimit counts the packets to clients above the rate of their
 	// account. The tunnel server drops those from clients.
 	DroppedLimit atomic.Uint64
 	// SCMPReplies counts the replies to SCMP echo and traceroute requests
-	// to the gateway's address, DroppedEndhost the other packets at the
-	// endhost port (see ListenEndhost).
+	// to the gateway's address, DroppedEndhost the packets at the endhost
+	// port without a reply (see ListenEndhost).
 	SCMPReplies, DroppedEndhost atomic.Uint64
 }
 
@@ -176,7 +187,7 @@ func New(cfg Config) (*Gateway, error) {
 		cfg:         cfg,
 		log:         cfg.Logger,
 		next:        cfg.Ports.First,
-		tunnels:     make([]atomic.Pointer[tunnel], int(cfg.Ports.Last-cfg.Ports.First)+1),
+		tunnels:     make([]atomic.Pointer[tunnel], cfg.Ports.Size()),
 		endhostPort: EndhostPort,
 		reserved:    map[uint16]reservation{},
 	}, nil
@@ -194,6 +205,11 @@ func (g *Gateway) tunnel(port uint16) *tunnel {
 // Packets for clients that arrive before are dropped.
 func (g *Gateway) SetWriter(w Writer) {
 	g.writer.Store(&w)
+}
+
+// Ports returns the range of ports for tunnels.
+func (g *Gateway) Ports() PortRange {
+	return g.cfg.Ports
 }
 
 // Counters returns the gateway's packet counters.
@@ -283,7 +299,7 @@ func (g *Gateway) Assign(remote netip.AddrPort, identity snaptun.Key) (netip.Add
 			}
 		}
 	}
-	size := int(g.cfg.Ports.Last-g.cfg.Ports.First) + 1
+	size := g.cfg.Ports.Size()
 	for _, useReserved := range []bool{false, true} {
 		if useReserved && len(g.reserved) == 0 {
 			break
@@ -424,7 +440,7 @@ func (g *Gateway) receive(t *tunnel) {
 			if errors.Is(err, snaptun.ErrRateLimited) {
 				g.counters.DroppedLimit.Add(uint64(dropped))
 			} else {
-				g.counters.DroppedSend.Add(uint64(dropped))
+				g.counters.DroppedToClients.Add(uint64(dropped))
 				g.log.Debug("Dropping packets for client", "client", t.peer.Assigned,
 					"packets", dropped, "err", err)
 			}
@@ -465,9 +481,15 @@ func (g *Gateway) HandlePackets(peer snaptun.Peer, pkts [][]byte) {
 		return
 	}
 	sent, err := t.conn.WriteBatch(msgs)
+	bytes := 0
+	for _, m := range msgs {
+		bytes += len(m.Buf)
+	}
 	g.counters.FromClients.Add(uint64(sent))
+	// If a few were not sent, which ones is not known: take the average.
+	g.counters.BytesFromClients.Add(uint64(bytes * sent / len(msgs)))
 	if dropped := len(msgs) - sent; dropped > 0 {
-		g.counters.DroppedSend.Add(uint64(dropped))
+		g.counters.DroppedFromClients.Add(uint64(dropped))
 		g.log.Debug("Sending packets from client", "client", peer.Assigned,
 			"dropped", dropped, "err", err)
 	}

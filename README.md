@@ -328,8 +328,7 @@ version 1 tokens only), so an older token does not undo a change.
 
 `Registry.Accounts` returns the current subscriptions with their limits and
 usage: packets and bytes forwarded and dropped in each direction, and refused
-tunnels. `snap-server` does not export them yet, and they start at zero when
-it restarts.
+tunnels. `snap-server` exports them as [metrics](#metrics).
 
 To try it, `snap-token` signs tokens with limits (rates in Mbit/s). Tokens
 without `-subscription` get a random one, each with limits of its own:
@@ -339,7 +338,7 @@ go run ./internal/cmd/snap-token sign -subscription "$(uuidgen)" -up 5 -down 20 
 ```
 
 Checking the limits takes no lock. In `BenchmarkServerDataPath`, a packet takes
-about 60 ns with a limit (`up-accounts`) and without one (`up`), and 36 ns if
+about 60 ns with a limit (`up-accounts`) and without one (`up`), and 42 ns if
 the limit drops it. With one subscription on all 16 threads at once, it takes
 about 280 ns, because they all update the same counters; that is still 3.6
 million packets per second.
@@ -369,6 +368,67 @@ stops; a crash loses the changes of the last second. It holds no keys or
 tokens, but the clients' addresses, and only its owner can read it. If it
 cannot be read, the server renames it to `.bad` and starts without it. To
 disconnect all clients, stop the server and delete the file.
+
+## Metrics
+
+`snap-server` serves Prometheus metrics at `/metrics` on an address of their
+own:
+
+```toml
+[metrics]
+listen = "127.0.0.1:40002"
+```
+
+**There is no access control, and the metrics show the usage of every
+subscription:** listen only where the operator can reach it. Without the
+option, there are no metrics.
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `snap_to_scion_router_packets_total`, `_bytes_total` | | Packets from clients sent into the AS |
+| `snap_to_endhost_packets_total`, `_bytes_total` | | Packets sent to clients |
+| `snap_to_scion_router_dropped_packets_total` | `reason`: `rate_limited`, `policy`, `no_route`, `send_failed` | Packets from clients dropped |
+| `snap_to_endhost_dropped_packets_total` | `reason`: `rate_limited`, `send_failed` | Packets to clients dropped |
+| `snap_to_scion_router_dropped_datagrams_total` | `reason`: `wireguard_error`, `unauthorized` | Tunnel messages without a valid session or registration |
+| `snap_handshakes_total` | `result`: `accepted`, `invalid`, `unauthorized`, `tunnel_limit`, `failed`, `cookie` | Handshakes; `failed` usually means that no port was free |
+| `snap_tunnels`, `snap_tunnel_ports` | | Tunnels, and how many are possible |
+| `snap_registered_identities`, `snap_scmp_replies_total` | | Registrations; replies to pings of the SNAP |
+| `snap_subscription_packets_total`, `_bytes_total` | `subscription`, `direction` | Usage within the rate |
+| `snap_subscription_dropped_packets_total`, `_dropped_bytes_total` | `subscription`, `direction` | What exceeded the rate |
+| `snap_subscription_rate_limit_bits_per_second` | `subscription`, `direction` | The rate |
+| `snap_subscription_tunnels`, `_tunnel_limit`, `_refused_handshakes_total` | `subscription` | Tunnels, their limit, and handshakes refused by it |
+
+`direction` is `up` (from the client) or `down`. Bytes of subscriptions are on
+the wire with the overhead of the tunnel, as the rate counts them; the other
+bytes are those of the SCION packets. The names without `subscription` are
+those of Anapaya's data plane where it has the same metric, but not all reasons
+are the same. The metrics of the process and the Go runtime are there too.
+
+A subscription has metrics while it has a registered identity. Its counters
+start at zero when it comes back, and all counters do when the server restarts;
+`rate` and `increase` in PromQL handle that. Some queries:
+
+```promql
+# Average and busiest 5 minutes of each subscription over a week, in bit/s
+8 * rate(snap_subscription_bytes_total[7d])
+max_over_time((8 * rate(snap_subscription_bytes_total[5m]))[7d:5m])
+
+# How much of its rate each subscription uses, from 0 to 1
+8 * rate(snap_subscription_bytes_total[5m]) / snap_subscription_rate_limit_bits_per_second
+
+# Bandwidth sold to the subscriptions that are connected: keep it below what
+# the SNAP and its links carry. Those that are not connected are missing.
+sum by (direction) (snap_subscription_rate_limit_bits_per_second)
+
+# Subscriptions that lose more than 1% of their packets to their rate
+rate(snap_subscription_dropped_packets_total[1h]) > 0.01 * rate(snap_subscription_packets_total[1h])
+
+# Less than 10% of the tunnel ports left
+snap_tunnels > 0.9 * snap_tunnel_ports
+```
+
+The counters behind the metrics are always on; `snap-server` reads them only
+when Prometheus asks.
 
 ## Endhost API discovery
 
