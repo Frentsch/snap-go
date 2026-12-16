@@ -31,7 +31,7 @@ LoadCredential=tunnel.key:/etc/snap-server/tunnel.key
 LoadCredential=tls.crt:/etc/snap-server/tls.crt
 LoadCredential=tls.key:/etc/snap-server/tls.key
 
-# One socket per client.
+# One socket per open tunnel.
 LimitNOFILE=65536
 
 # For full receive buffers, set net.core.rmem_max=4194304 with sysctl.

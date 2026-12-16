@@ -19,8 +19,11 @@ key_file = "/run/credentials/snap-server.service/tunnel.key"
 # CHANGE: this host's own IP address in the AS. The edge router sends the
 # replies to it, so there must be no NAT in between.
 address = "10.0.0.10"
-# CHANGE: one port per client, inside "dispatched_ports" of topology.json.
-ports = "31000-31999"
+# CHANGE: one port per open tunnel, inside "dispatched_ports" of topology.json.
+# A client can have several tunnels: scion-snap and snet open one per socket.
+# Clients do not connect to these ports, only to tunnel.listen. Routers and
+# hosts in the AS send to them; block them from the internet.
+ports = "31000-32767"
 
 [control]
 # TCP port for the SNAP control plane and the endhost API.
