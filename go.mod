@@ -57,6 +57,7 @@ require (
 	zgo.at/zcache/v2 v2.1.0 // indirect
 )
 
-// Until the snet underlay hook is merged into scionproto, build against a
-// scionproto checkout that has it (the Hummingbird fork's hook branch).
-replace github.com/scionproto/scion => ../scion
+// Until the snet underlay hook is merged into scionproto, build against the
+// branch of its pull request, snet-underlay-dialer-upstream. Then remove this
+// and require a scionproto version that has the hook.
+replace github.com/scionproto/scion => github.com/Frentsch/scion v0.0.0-20261214084339-64144d419620

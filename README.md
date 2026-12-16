@@ -317,11 +317,21 @@ go build ./...
 go test ./...
 ```
 
-`go.mod` replaces `github.com/scionproto/scion` with `../scion`, a checkout
-that has the `snet` underlay hook, until the hook is merged upstream.
+Until the `snet` underlay hook is merged upstream, `go.mod` replaces
+`github.com/scionproto/scion` with a commit of the branch
+`snet-underlay-dialer-upstream` in
+[Frentsch/scion](https://github.com/Frentsch/scion). To move to a newer commit:
 
-The hook is not published yet. Until it is, building snap-go needs a local
-scionproto checkout with the hook next to this repository.
+```sh
+go mod edit -replace github.com/scionproto/scion=github.com/Frentsch/scion@snet-underlay-dialer-upstream
+go mod tidy
+```
+
+Go ignores the `replace` of a dependency, so a module that imports snap-go
+needs the same line in its own `go.mod`.
+
+To build against a local scion checkout, use a `go.work` file or, for the
+deployment binaries, `SCION_DIR=../scion deploy/build.sh`.
 
 The interoperability test against Anapaya's Rust SNAP (PocketSCION) runs when
 `SNAP_INTEROP_ENDHOST_API` and `SNAP_INTEROP_AA` are set; see
