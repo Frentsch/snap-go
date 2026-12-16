@@ -46,6 +46,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/scionproto/scion/pkg/addr"
 
@@ -122,6 +123,10 @@ type Gateway struct {
 	// endhostPort is EndhostPort; tests change it.
 	endhostPort uint16
 	closed      bool
+	// reserved holds the ports reserved by Reserve.
+	reserved map[uint16]reservation
+	// version changes with every change of the assignments, under mu.
+	version atomic.Uint64
 
 	counters Counters
 	// smallBuffer is set once a socket got a smaller receive buffer than
@@ -173,6 +178,7 @@ func New(cfg Config) (*Gateway, error) {
 		next:        cfg.Ports.First,
 		tunnels:     make([]atomic.Pointer[tunnel], int(cfg.Ports.Last-cfg.Ports.First)+1),
 		endhostPort: EndhostPort,
+		reserved:    map[uint16]reservation{},
 	}, nil
 }
 
@@ -195,46 +201,140 @@ func (g *Gateway) Counters() *Counters {
 	return &g.counters
 }
 
+// Assignment is a port that is assigned to the tunnel of a client.
+type Assignment struct {
+	Port     uint16
+	Remote   netip.AddrPort
+	Identity snaptun.Key
+}
+
+// reservation is an Assignment from before a restart that the client has not
+// claimed yet.
+type reservation struct {
+	remote   netip.AddrPort
+	identity snaptun.Key
+	until    time.Time
+}
+
+// Version returns a number that changes whenever Assignments does, except
+// when reservations expire.
+func (g *Gateway) Version() uint64 {
+	return g.version.Load()
+}
+
+// Assignments returns the ports of all tunnels, and those that are reserved at
+// now, for Reserve after a restart.
+func (g *Gateway) Assignments(now time.Time) []Assignment {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var as []Assignment
+	for i := range g.tunnels {
+		if t := g.tunnels[i].Load(); t != nil {
+			as = append(as, Assignment{
+				Port:     g.cfg.Ports.First + uint16(i),
+				Remote:   t.peer.Remote,
+				Identity: t.peer.Identity,
+			})
+		}
+	}
+	for port, r := range g.reserved {
+		if r.until.After(now) {
+			as = append(as, Assignment{Port: port, Remote: r.remote, Identity: r.identity})
+		}
+	}
+	return as
+}
+
+// Reserve reserves ports until a time for the clients that had them before a
+// restart: a client gets its port again when its tunnel comes back from the
+// same address with the same identity. This matters because its port is part
+// of its SCION address, and clients give a tunnel up if the address changes.
+// Other tunnels get a reserved port only if no other is free. Ports outside
+// the gateway's range are ignored.
+func (g *Gateway) Reserve(until time.Time, as []Assignment) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, a := range as {
+		if !g.cfg.Ports.Contains(a.Port) || g.tunnel(a.Port) != nil {
+			continue
+		}
+		g.reserved[a.Port] = reservation{remote: a.Remote, identity: a.Identity, until: until}
+	}
+	g.version.Add(1)
+}
+
 // Assign opens a socket on a free port for a new tunnel and returns the
-// address. It is the server's Assign.
+// address: on the port that Reserve reserved for the client, if any. It is
+// the server's Assign.
 func (g *Gateway) Assign(remote netip.AddrPort, identity snaptun.Key) (netip.AddrPort, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.closed {
 		return netip.AddrPort{}, errors.New("gateway closed")
 	}
+	now := time.Now()
+	for port, r := range g.reserved {
+		switch {
+		case !r.until.After(now):
+			delete(g.reserved, port)
+		case r.remote == remote && r.identity == identity:
+			if local, ok, err := g.open(port, remote, identity); ok || err != nil {
+				return local, err
+			}
+		}
+	}
 	size := int(g.cfg.Ports.Last-g.cfg.Ports.First) + 1
-	for range size {
-		port := g.next
-		if g.next == g.cfg.Ports.Last {
-			g.next = g.cfg.Ports.First
-		} else {
-			g.next++
+	for _, useReserved := range []bool{false, true} {
+		if useReserved && len(g.reserved) == 0 {
+			break
 		}
-		if g.tunnel(port) != nil {
-			continue
+		for range size {
+			port := g.next
+			if g.next == g.cfg.Ports.Last {
+				g.next = g.cfg.Ports.First
+			} else {
+				g.next++
+			}
+			if _, reserved := g.reserved[port]; reserved != useReserved {
+				continue
+			}
+			if local, ok, err := g.open(port, remote, identity); ok || err != nil {
+				return local, err
+			}
 		}
-		local := netip.AddrPortFrom(g.cfg.IP, port)
-		udpConn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(local))
-		if err != nil {
-			// The port is taken by another program.
-			continue
-		}
-		g.setReadBuffer(udpConn)
-		conn, err := udpsock.NewConn(udpConn)
-		if err != nil {
-			_ = udpConn.Close()
-			return netip.AddrPort{}, err
-		}
-		t := &tunnel{
-			peer: snaptun.Peer{Remote: remote, Identity: identity, Assigned: local},
-			conn: conn,
-		}
-		g.tunnels[port-g.cfg.Ports.First].Store(t)
-		go g.receive(t)
-		return local, nil
 	}
 	return netip.AddrPort{}, errors.New("no free tunnel port")
+}
+
+// open opens the socket of a new tunnel on port. It returns false if the port
+// is not free. The caller holds mu.
+func (g *Gateway) open(port uint16, remote netip.AddrPort, identity snaptun.Key) (netip.AddrPort,
+	bool, error) {
+
+	if g.tunnel(port) != nil {
+		return netip.AddrPort{}, false, nil
+	}
+	local := netip.AddrPortFrom(g.cfg.IP, port)
+	udpConn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(local))
+	if err != nil {
+		// The port is taken by another program.
+		return netip.AddrPort{}, false, nil
+	}
+	g.setReadBuffer(udpConn)
+	conn, err := udpsock.NewConn(udpConn)
+	if err != nil {
+		_ = udpConn.Close()
+		return netip.AddrPort{}, false, err
+	}
+	t := &tunnel{
+		peer: snaptun.Peer{Remote: remote, Identity: identity, Assigned: local},
+		conn: conn,
+	}
+	g.tunnels[port-g.cfg.Ports.First].Store(t)
+	delete(g.reserved, port)
+	g.version.Add(1)
+	go g.receive(t)
+	return local, true, nil
 }
 
 // setReadBuffer sets the configured receive buffer on a tunnel's socket. A
@@ -265,6 +365,7 @@ func (g *Gateway) Remove(peer snaptun.Peer) {
 		return
 	}
 	g.tunnels[port-g.cfg.Ports.First].Store(nil)
+	g.version.Add(1)
 	_ = t.conn.Close()
 }
 

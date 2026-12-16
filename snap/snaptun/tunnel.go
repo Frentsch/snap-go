@@ -38,6 +38,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/scionproto/scion/pkg/log"
@@ -203,6 +204,10 @@ type Tunnel struct {
 	err          error
 	readDeadline time.Time
 	deadlineCh   chan struct{}
+
+	// unanswered is when the first packet was sent after the last message
+	// that arrived from the data plane, in Unix nanoseconds, or zero.
+	unanswered atomic.Int64
 }
 
 // received is a packet in the receive queue. packet is a part of buf, which
@@ -372,10 +377,29 @@ func (t *Tunnel) WritePacket(p []byte) error {
 	if _, err := t.conn.WriteToUDPAddrPort(pkt, t.cfg.DataPlane); err != nil {
 		return err
 	}
+	if t.unanswered.Load() == 0 {
+		t.unanswered.CompareAndSwap(0, now.UnixNano())
+	}
 	t.mu.Lock()
 	t.lastSent = now
 	t.mu.Unlock()
 	return nil
+}
+
+// answered records that a message arrived from the data plane.
+func (t *Tunnel) answered() {
+	if t.unanswered.Load() != 0 {
+		t.unanswered.Store(0)
+	}
+}
+
+// silent reports whether the data plane has not answered for so long that it
+// has probably lost the session, for example in a restart. It answers packets
+// after Keepalive at the latest, with a keepalive. The rule is WireGuard's.
+func (t *Tunnel) silent(now time.Time) bool {
+	since := t.unanswered.Load()
+	return since != 0 &&
+		now.Sub(time.Unix(0, since)) >= t.timers.Keepalive+t.timers.RekeyTimeout
 }
 
 // MTU returns the largest SCION packet that the tunnel carries.
@@ -581,6 +605,7 @@ func (t *Tunnel) openData(pkt []byte) []byte {
 		log.Debug("SNAP tunnel: dropping data message", "err", err)
 		return nil
 	}
+	t.answered()
 	return plain
 }
 
@@ -665,6 +690,7 @@ func (t *Tunnel) handleResponse(pkt []byte) {
 	t.pending = nil
 	t.lostSince = time.Time{}
 	t.assigned = assigned
+	t.answered()
 	t.mu.Unlock()
 
 	// The responder can use the session only after it received a data
@@ -752,7 +778,7 @@ func (t *Tunnel) onTick(now time.Time) {
 				out = append(out, pkt)
 			}
 		}
-	case cur != nil && now.Sub(cur.created) >= t.timers.RekeyAfter:
+	case cur != nil && (now.Sub(cur.created) >= t.timers.RekeyAfter || t.silent(now)):
 		if pkt, err := t.startInitiationLocked(now, true); err == nil {
 			out = append(out, pkt)
 		}

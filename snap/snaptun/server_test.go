@@ -775,3 +775,58 @@ func TestPacketsDoNotAllocate(t *testing.T) {
 		}
 	}), 1.0)
 }
+
+// TestClientReconnectsAfterServerRestart checks that a client notices soon
+// that the server has lost its session, and not only when the session is due
+// for a new handshake.
+func TestClientReconnectsAfterServerRestart(t *testing.T) {
+	id := newID(t)
+	auth := newAllowList(id)
+	s := startServer(t, auth, func(c *ServerConfig) { c.Keepalive = 50 * time.Millisecond })
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	// The client waits 300 ms for an answer.
+	tun, err := dialServer(t, ctx, s, id, nil, Timers{
+		Keepalive: 100 * time.Millisecond, RekeyTimeout: 200 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	session := func() *session {
+		tun.mu.Lock()
+		defer tun.mu.Unlock()
+		return tun.current
+	}
+	before := session()
+
+	// The server answers packets with keepalives at least: no new handshake,
+	// neither while sending nor while idle.
+	for range 10 {
+		require.NoError(t, tun.WritePacket([]byte("x")))
+		receive(t, s)
+		time.Sleep(80 * time.Millisecond)
+	}
+	time.Sleep(600 * time.Millisecond)
+	require.Same(t, before, session())
+
+	// Restart the server on the same address, with the same key.
+	addr := net.UDPAddrFromAddrPort(s.LocalAddr())
+	require.NoError(t, s.Close())
+	conn, err := net.ListenUDP("udp4", addr)
+	require.NoError(t, err)
+	packets := make(chan string, 16)
+	restarted, err := NewServer(conn, ServerConfig{
+		Identity: s.cfg.Identity, Authorizer: auth,
+		OnPacket: func(_ Peer, pkt []byte) { packets <- string(pkt) },
+	})
+	require.NoError(t, err)
+	defer restarted.Close()
+	require.NoError(t, tun.WritePacket([]byte("lost")))
+	require.Eventually(t, func() bool { return session() != before },
+		2*time.Second, 10*time.Millisecond)
+	require.NoError(t, tun.WritePacket([]byte("after the restart")))
+	select {
+	case p := <-packets:
+		assert.Equal(t, "after the restart", p)
+	case <-time.After(2 * time.Second):
+		t.Fatal("no packet after the restart")
+	}
+}

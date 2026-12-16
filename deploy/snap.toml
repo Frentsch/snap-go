@@ -5,6 +5,9 @@
 # The AS's topology.json, from the edge router. It is read at startup only.
 topology = "/etc/snap-server/topology.json"
 log_level = "info"
+# Keeps the clients' registrations and addresses across restarts. systemd
+# creates the directory.
+state_file = "/var/lib/snap-server/state.json"
 
 [tunnel]
 # UDP port for the clients' tunnels. It must not be in gateway.ports.

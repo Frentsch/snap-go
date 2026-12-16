@@ -187,3 +187,52 @@ func TestRegistrySubscriptions(t *testing.T) {
 	require.Len(t, r.Accounts(), 1)
 	assert.Equal(t, subB.String(), r.Accounts()[0].ID())
 }
+
+// TestRegistryRegistrations moves registrations to a new registry, as a
+// restart does.
+func TestRegistryRegistrations(t *testing.T) {
+	now := time.Now()
+	old := server.NewRegistry(server.WithLimits(server.LimitsConfig{
+		Default: snaptun.Limits{UpBPS: 1000, DownBPS: 1000, Tunnels: 3},
+	}))
+	regs := []server.Registration{
+		{TokenID: "a1", Subscription: uuid.New(), Identity: ident(1), Lifetime: time.Minute,
+			IssuedAt: now.Add(-time.Minute), Limits: snaptun.Limits{UpBPS: 7, DownBPS: 8}},
+		{TokenID: "b1", Subscription: uuid.New(), Identity: ident(2), Lifetime: time.Hour},
+	}
+	version := old.Version()
+	for _, reg := range regs {
+		_, err := old.Register(now, reg)
+		require.NoError(t, err)
+		assert.NotEqual(t, version, old.Version())
+		version = old.Version()
+	}
+	assert.ElementsMatch(t, regs, old.Registrations(now))
+
+	// The new registry has other defaults: they apply where the token has no
+	// limit. The token's limits stay, and an older token does not change them.
+	r := server.NewRegistry(server.WithLimits(server.LimitsConfig{
+		Default: snaptun.Limits{UpBPS: 2000, DownBPS: 2000, Tunnels: 4},
+	}))
+	now = now.Add(30 * time.Second)
+	for _, reg := range old.Registrations(now) {
+		_, err := r.Register(now, reg)
+		require.NoError(t, err)
+	}
+	a, ok := r.Authorization(now, ident(1))
+	require.True(t, ok)
+	assert.Equal(t, snaptun.Limits{UpBPS: 7, DownBPS: 8, Tunnels: 4}, a.Account.Limits())
+	assert.False(t, r.Authorized(now.Add(30*time.Second), ident(1)), "the expiry stays")
+	_, err := r.Register(now, server.Registration{TokenID: "a0", Subscription: regs[0].Subscription,
+		Identity: ident(3), Lifetime: time.Minute, IssuedAt: now.Add(-time.Hour)})
+	require.NoError(t, err)
+	assert.Equal(t, uint64(7), a.Account.Limits().UpBPS)
+	b, ok := r.Authorization(now, ident(2))
+	require.True(t, ok)
+	assert.Equal(t, snaptun.Limits{UpBPS: 2000, DownBPS: 2000, Tunnels: 4}, b.Account.Limits())
+
+	assert.Len(t, old.Registrations(now.Add(30*time.Second)), 1, "without expired ones")
+	version = old.Version()
+	old.RemoveExpired(now.Add(30 * time.Second))
+	assert.NotEqual(t, version, old.Version())
+}

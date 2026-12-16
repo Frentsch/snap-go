@@ -31,6 +31,10 @@ LoadCredential=tunnel.key:/etc/snap-server/tunnel.key
 LoadCredential=tls.crt:/etc/snap-server/tls.crt
 LoadCredential=tls.key:/etc/snap-server/tls.key
 
+# state_file in snap.toml.
+StateDirectory=snap-server
+StateDirectoryMode=0700
+
 # One socket per open tunnel.
 LimitNOFILE=65536
 

@@ -60,6 +60,8 @@ type Registry struct {
 	accounts map[uuid.UUID]*account
 	// epoch is the revocation epoch. It changes under mu.
 	epoch atomic.Uint64
+	// version changes with every change of the registrations, under mu.
+	version atomic.Uint64
 }
 
 // session is the registration of an identity.
@@ -73,8 +75,10 @@ type session struct {
 // has a registered identity.
 type account struct {
 	*snaptun.Account
-	// issued is when the token was issued that the limits are from.
+	// issued is when the token was issued that the limits are from, and
+	// limits are those in the token, without the defaults.
 	issued time.Time
+	limits snaptun.Limits
 }
 
 // LimitsConfig configures the limits of subscriptions.
@@ -157,6 +161,7 @@ func (r *Registry) Register(now time.Time, reg Registration) (bool, error) {
 		r.epoch.Add(1)
 	}
 	r.sessions[reg.Identity] = s
+	r.version.Add(1)
 	return !known, nil
 }
 
@@ -171,7 +176,7 @@ func (r *Registry) account(reg Registration) *snaptun.Account {
 	if ok && reg.IssuedAt.Before(a.issued) {
 		return a.Account
 	}
-	a.issued = reg.IssuedAt
+	a.issued, a.limits = reg.IssuedAt, reg.Limits
 	l := reg.Limits
 	if l.UpBPS == 0 {
 		l.UpBPS = r.cfg.Default.UpBPS
@@ -238,6 +243,7 @@ func (r *Registry) RemoveExpired(now time.Time) {
 			active[s.subscription] = true
 		} else {
 			delete(r.sessions, id)
+			r.version.Add(1)
 		}
 	}
 	for sub := range r.accounts {
@@ -250,6 +256,37 @@ func (r *Registry) RemoveExpired(now time.Time) {
 			delete(r.keys, k)
 		}
 	}
+}
+
+// Version returns a number that changes whenever Registrations does.
+func (r *Registry) Version() uint64 {
+	return r.version.Load()
+}
+
+// Registrations returns the registrations that have not expired at now, for
+// registering them again after a restart: their Lifetime is what is left at
+// now. Limits are those of the subscription's latest token, without the
+// defaults.
+func (r *Registry) Registrations(now time.Time) []Registration {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	regs := make([]Registration, 0, len(r.keys))
+	for token, id := range r.keys {
+		s, ok := r.sessions[id]
+		if !ok || !s.expiry.After(now) {
+			continue
+		}
+		a := r.accounts[s.subscription]
+		regs = append(regs, Registration{
+			TokenID:      token,
+			Subscription: s.subscription,
+			Limits:       a.limits,
+			IssuedAt:     a.issued,
+			Identity:     id,
+			Lifetime:     s.expiry.Sub(now),
+		})
+	}
+	return regs
 }
 
 // RemoveExpiredEvery calls RemoveExpired every interval until ctx is done.

@@ -123,6 +123,11 @@ func run(ctx context.Context, cfgPath string) error {
 	}
 	registry := server.NewRegistry(server.WithLimits(cfg.limits()))
 	go registry.RemoveExpiredEvery(ctx, registryCleanup)
+	// Restore the state before the first handshake.
+	saver, err := openState(cfg.StateFile, registry, gw, logger)
+	if err != nil {
+		return err
+	}
 	tunAddr, err := net.ResolveUDPAddr("udp", cfg.Tunnel.Listen)
 	if err != nil {
 		return fmt.Errorf("tunnel.listen: %w", err)
@@ -141,6 +146,9 @@ func run(ctx context.Context, cfgPath string) error {
 	}
 	defer tun.Close()
 	gw.SetWriter(tun)
+	// Deferred after tun.Close, so that it runs before: closing removes the
+	// tunnels, and the state must have them.
+	defer saver.close()
 
 	// Control plane and endhost API.
 	mux := http.NewServeMux()

@@ -41,6 +41,11 @@ type config struct {
 	Topology string `toml:"topology"`
 	// LogLevel is debug, info, warn or error. The default is info.
 	LogLevel string `toml:"log_level"`
+	// StateFile keeps the registered identities and the ports of the tunnels
+	// across restarts, so that clients can continue with the address that
+	// they had. The directory must exist and be writable. By default, a
+	// restart loses them.
+	StateFile string `toml:"state_file"`
 
 	Tunnel struct {
 		// Listen is the UDP address of the tunnel server.

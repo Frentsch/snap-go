@@ -441,3 +441,50 @@ func TestNewValidation(t *testing.T) {
 		assert.Error(t, err)
 	}
 }
+
+func TestReserve(t *testing.T) {
+	const first = 42100
+	gw, err := New(Config{
+		IA: localIA, IP: loopback, Ports: PortRange{First: first, Last: first + 2},
+	})
+	require.NoError(t, err)
+	defer gw.Close()
+	client := func(i byte) (netip.AddrPort, snaptun.Key) {
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, i}), 1000), snaptun.Key{i}
+	}
+	assign := func(i byte) uint16 {
+		a, err := gw.Assign(client(i))
+		require.NoError(t, err)
+		return a.Port()
+	}
+	remote1, id1 := client(1)
+	remote2, id2 := client(2)
+	reserved := []Assignment{
+		{Port: first, Remote: remote1, Identity: id1},
+		{Port: first + 1, Remote: remote2, Identity: id2},
+	}
+	version := gw.Version()
+	gw.Reserve(time.Now().Add(time.Hour), append(reserved,
+		Assignment{Port: first + 3, Remote: remote1, Identity: id1})) // out of range
+	assert.NotEqual(t, version, gw.Version())
+	assert.ElementsMatch(t, reserved, gw.Assignments(time.Now()))
+	assert.Empty(t, gw.Assignments(time.Now().Add(2*time.Hour)), "expired")
+
+	// Another client gets a port that is not reserved, and the client its
+	// own, unless the identity is another.
+	assert.Equal(t, uint16(first+2), assign(3))
+	assert.Equal(t, uint16(first+1), assign(2))
+	assert.Len(t, gw.Assignments(time.Now()), 3)
+	// Only the reserved port is left: it is better than none.
+	other, err := gw.Assign(remote1, snaptun.Key{9})
+	require.NoError(t, err)
+	assert.Equal(t, uint16(first), other.Port())
+	_, err = gw.Assign(remote1, id1)
+	require.Error(t, err)
+
+	// A released port is not reserved any more, nor is one after its time.
+	gw.Remove(snaptun.Peer{Remote: remote2, Identity: id2,
+		Assigned: netip.AddrPortFrom(loopback, first+1)})
+	gw.Reserve(time.Now().Add(-time.Second), reserved[1:])
+	assert.Equal(t, uint16(first+1), assign(4))
+}

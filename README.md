@@ -344,6 +344,32 @@ the limit drops it. With one subscription on all 16 threads at once, it takes
 about 280 ns, because they all update the same counters; that is still 3.6
 million packets per second.
 
+## Restarting the SNAP
+
+A client registers its identity only when its token is renewed, and gives its
+tunnel up if the SNAP assigns another address. `snap-server` therefore keeps
+two things across restarts if `state_file` is set:
+
+- **The registrations,** with their expiry and the limits from the token. The
+  defaults in `[limits]` are not stored, so changed ones apply after the
+  restart.
+- **The port of each tunnel.** For 10 minutes after the restart, a port is
+  reserved for the client that had it, recognized by its address and identity.
+  Others get it only if no other port is free.
+
+The sessions are not kept, because their keys should not be on disk. Clients
+have to notice that the SNAP no longer answers and handshake again: the Go and
+Rust clients do so 15 s after they sent a packet without an answer, the rule of
+WireGuard, and JPAN when its session is 2 minutes old. Packets in between are
+lost. A Go or Rust client that only waits for packets also takes up to 2
+minutes. Usage counters start at zero.
+
+The file is replaced atomically, at most once per second and when the server
+stops; a crash loses the changes of the last second. It holds no keys or
+tokens, but the clients' addresses, and only its owner can read it. If it
+cannot be read, the server renames it to `.bad` and starts without it. To
+disconnect all clients, stop the server and delete the file.
+
 ## Endhost API discovery
 
 A host does not need to know its endhost API. Anapaya's endhost API discovery
