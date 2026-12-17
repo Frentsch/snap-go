@@ -23,8 +23,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 )
@@ -50,16 +52,29 @@ func WithJWKSLogger(l *slog.Logger) JWKSOption {
 	return func(s *JWKSStore) { s.log = l }
 }
 
+// WithJWKSOnUpdate sets a function that is called after every successful
+// fetch, also if the keys are the same, before Key returns the new keys. It
+// must not call the store. With Registry.RemoveRevoked, it ends the
+// registrations whose key is no longer in the set.
+func WithJWKSOnUpdate(f func(keys []ed25519.PublicKey)) JWKSOption {
+	return func(s *JWKSStore) { s.onUpdate = f }
+}
+
 // JWKSStore holds the Ed25519 keys of a JWK set fetched from a URL. As in
 // the Rust SNAP (snap-control JwksKeyStore), it fetches the set periodically
 // and whenever a key ID is asked for that it does not have. Keys without a
 // key ID, and keys that are not Ed25519 (kty "OKP", crv "Ed25519"), are
-// skipped. A key stays in the store once fetched, even if a later set no
-// longer contains it; a key whose material changes is replaced.
+// skipped.
+//
+// Unlike there, a key that is no longer in the set is removed, so that its
+// tokens are not valid any more. If a fetch fails, the store keeps the keys
+// that it has. A set without any usable key counts as a failure, because it
+// is more likely a mistake than meant to lock out everybody.
 type JWKSStore struct {
-	url    string
-	client *http.Client
-	log    *slog.Logger
+	url      string
+	client   *http.Client
+	log      *slog.Logger
+	onUpdate func(keys []ed25519.PublicKey)
 
 	mu    sync.Mutex
 	keys  map[string]ed25519.PublicKey
@@ -152,8 +167,16 @@ func (s *JWKSStore) run(ctx context.Context, refresh time.Duration) {
 			s.log.Warn("Fetching JWKS failed", "url", s.url, "err", err)
 		}
 		s.mu.Lock()
-		for kid, key := range keys {
-			s.keys[kid] = key
+		if err == nil {
+			if s.onUpdate != nil {
+				s.onUpdate(slices.Collect(maps.Values(keys)))
+			}
+			for kid := range s.keys {
+				if _, ok := keys[kid]; !ok {
+					s.log.Info("Key removed from the JWKS", "kid", kid)
+				}
+			}
+			s.keys = keys
 		}
 		close(s.fetched)
 		s.fetched = make(chan struct{})
@@ -204,6 +227,9 @@ func (s *JWKSStore) get(ctx context.Context) (map[string]ed25519.PublicKey, erro
 			continue
 		}
 		keys[k.Kid] = ed25519.PublicKey(x)
+	}
+	if len(keys) == 0 {
+		return nil, errors.New("no usable key in the JWKS")
 	}
 	return keys, nil
 }

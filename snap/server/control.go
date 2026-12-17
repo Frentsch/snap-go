@@ -227,6 +227,7 @@ func (s *controlService) RegisterSnapTunIdentity(ctx context.Context,
 		IssuedAt:     claims.IssuedAt,
 		Identity:     identity,
 		Lifetime:     lifetime,
+		TokenKey:     claims.Key,
 	})
 	if err != nil {
 		s.cfg.Logger.Info("Refused identity", "key", claims.ID,

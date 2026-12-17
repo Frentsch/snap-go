@@ -16,6 +16,7 @@ package server
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -58,10 +59,12 @@ type Claims struct {
 	Limits snaptun.Limits
 	// Expiry is the expiration time ("exp").
 	Expiry time.Time
+	// Key is the key that verified the token.
+	Key ed25519.PublicKey
 	// Issuer ("iss"), Audience ("aud"), NotBefore ("nbf") and IssuedAt
 	// ("iat") are set in version 1 only.
 	Issuer    string
-	Audience  string
+	Audience  []string
 	NotBefore time.Time
 	IssuedAt  time.Time
 }
@@ -159,10 +162,17 @@ func parseV1(raw map[string]json.RawMessage) (Claims, error) {
 	for _, f := range []struct {
 		name string
 		dst  *string
-	}{{"iss", &c.Issuer}, {"aud", &c.Audience}, {"jti", &c.ID}, {"pssid", &c.PSSID}} {
+	}{{"iss", &c.Issuer}, {"jti", &c.ID}, {"pssid", &c.PSSID}} {
 		if *f.dst, err = stringClaim(raw, f.name); err != nil {
 			return Claims{}, err
 		}
+	}
+	aud, ok := raw["aud"]
+	if !ok {
+		return Claims{}, errors.New("missing claim aud")
+	}
+	if c.Audience, err = parseAudience(aud); err != nil {
+		return Claims{}, err
 	}
 	for _, f := range []struct {
 		name string
@@ -183,6 +193,19 @@ func parseV1(raw map[string]json.RawMessage) (Claims, error) {
 	}
 	c.Subscription = uuid.UUID(b[1:])
 	return c, nil
+}
+
+// parseAudience parses an "aud" claim, a string or an array of strings.
+func parseAudience(v json.RawMessage) ([]string, error) {
+	var one *string
+	if json.Unmarshal(v, &one) == nil && one != nil {
+		return []string{*one}, nil
+	}
+	var many []string
+	if json.Unmarshal(v, &many) != nil || many == nil {
+		return nil, errors.New("invalid claim aud")
+	}
+	return many, nil
 }
 
 func stringClaim(raw map[string]json.RawMessage, name string) (string, error) {

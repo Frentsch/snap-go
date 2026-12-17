@@ -23,6 +23,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -46,6 +47,11 @@ type config struct {
 	// they had. The directory must exist and be writable. By default, a
 	// restart loses them.
 	StateFile string `toml:"state_file"`
+	// AddressLog is a file that records which subscription had which SCION
+	// address and port, from when to when, one JSON object per line. The
+	// server only appends to it; the operator must delete old records. The
+	// default is no such log.
+	AddressLog string `toml:"address_log"`
 
 	Tunnel struct {
 		// Listen is the UDP address of the tunnel server.
@@ -102,11 +108,24 @@ type config struct {
 		PublicKey string `toml:"public_key"`
 		// PublicKeyFile is the file of a static Ed25519 public key in PEM.
 		PublicKeyFile string `toml:"public_key_file"`
-		// JWKSURL is the URL of a JWK set.
+		// JWKSURL is the URL of a JWK set, for tokens with a key ID. With
+		// only this key source, tokens without a key ID are rejected. When a
+		// key disappears from the set, its tokens and the registrations made
+		// with them end.
 		JWKSURL string `toml:"jwks_url"`
-		// JWKSRefresh is how often the JWK set is fetched. The default is
-		// 10m.
+		// JWKSRefresh is how often the JWK set is fetched, and so how long a
+		// removed key can stay valid. The default is 10m.
 		JWKSRefresh duration `toml:"jwks_refresh"`
+		// Audience is the audience ("aud") that tokens must have, such as an
+		// ID of this SNAP, so that tokens for other SNAPs are not valid here.
+		// By default, a token must have the audience "snap", if it has one.
+		Audience string `toml:"audience"`
+		// Issuers are the accepted issuers ("iss"). By default, the issuer
+		// is not checked.
+		Issuers []string `toml:"issuers"`
+		// RequireRate rejects tokens that set no rate in "snap_limits",
+		// instead of applying limits.default_rate_mbps.
+		RequireRate bool `toml:"require_rate"`
 	} `toml:"tokens"`
 
 	// Limits apply to each subscription (purchase), which the token's "pssid"
@@ -199,6 +218,9 @@ func (c *config) validate() error {
 	}
 	if (c.Control.TLSCert == "") != (c.Control.TLSKey == "") {
 		errs = append(errs, errors.New("control.tls_cert and control.tls_key go together"))
+	}
+	if slices.Contains(c.Tokens.Issuers, "") {
+		errs = append(errs, errors.New("tokens.issuers must not contain an empty string"))
 	}
 	if c.Tokens.JWKSRefresh == 0 {
 		c.Tokens.JWKSRefresh = duration(10 * time.Minute)

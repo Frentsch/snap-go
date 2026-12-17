@@ -266,6 +266,36 @@ scion-sdk. Close the dialer to stop the registrations.
 `--aa` or `SCION_AA_URL`, as an alternative to a fixed token in
 `SCION_ENDHOST_TOKEN`.
 
+### Token checks of the SNAP
+
+`snap-server` verifies tokens as Anapaya's SNAP does: signature, `exp`, and the
+audience `snap`. It also checks `nbf`. With an AA of your own, turn on the other
+checks too:
+
+```toml
+[tokens]
+jwks_url = "https://keys.example.org/jwks.json"
+audience = "snap-zrh1"         # this SNAP's ID; default: "snap"
+issuers = ["aa.example.org"]   # default: not checked
+require_rate = true            # default: limits.default_rate_mbps applies
+```
+
+- **`audience`** keeps tokens for one SNAP from working at another. `aud` can be
+  an array, for tokens that are valid at several SNAPs, but Anapaya's SNAP does
+  not accept one.
+- **`require_rate`** rejects tokens without a rate in
+  [`snap_limits`](#limits-per-subscription).
+- **Without `public_key`,** tokens need a key ID (`kid`) from the key set.
+
+**Revoking a key.** Remove it from the key set. At the next fetch, every
+`jwks_refresh` (10 minutes by default), the SNAP stops accepting its tokens and
+ends the tunnels that were registered with them, whatever their expiry. So when
+you rotate keys, keep the old one in the set until its last token has expired. If
+the key set cannot be fetched or has no usable key, the SNAP keeps the keys that
+it has: to revoke the only key, put a new one in its place. A changed
+`public_key` takes effect at the restart, also for the registrations in
+`state_file`.
+
 ## Limits per subscription
 
 A subscription (a purchase of SCION access) grants a rate in each direction and
@@ -304,7 +334,8 @@ version 1 tokens only), so an older token does not undo a change.
 - **What counts.** The size of the packets between client and SNAP, including
   the overhead of the tunnel: the SCION packet plus 60 bytes with IPv4, or 80
   with IPv6. Every packet that the SNAP forwards counts, Hummingbird packets
-  included. Smaller packets count as `min_packet`, because most of the cost of
+  included: border routers do not drop what exceeds a reservation but forward it
+  as best effort, so exempt packets would have no limit. Smaller packets count as `min_packet`, because most of the cost of
   forwarding is per packet: at 256 bytes, 20 Mbit/s allow 9,766 packets per
   second. Handshakes do not count.
 - **Bursts.** A subscription that was idle can send what its rate allows in
@@ -368,6 +399,35 @@ stops; a crash loses the changes of the last second. It holds no keys or
 tokens, but the clients' addresses, and only its owner can read it. If it
 cannot be read, the server renames it to `.bad` and starts without it. To
 disconnect all clients, stop the server and delete the file.
+
+## Address log
+
+To trace abuse, the operator has to know which subscription used a SCION address
+and port at a certain time. `snap-server` records that if `address_log` is set:
+
+```toml
+address_log = "/var/lib/snap-server/addresses.log"
+```
+
+Each line is a JSON object:
+
+```json
+{"time":"2026-12-17T12:18:38.14Z","event":"assigned","subscription":"cbccb09b-fe89-49e6-8504-6aa77a222d02","address":"1-ff00:0:110,10.0.0.5","port":31001}
+{"time":"2026-12-17T12:40:45.18Z","event":"released","subscription":"cbccb09b-fe89-49e6-8504-6aa77a222d02","address":"1-ff00:0:110,10.0.0.5","port":31001,"since":"2026-12-17T12:18:38.14Z"}
+```
+
+- **Release.** Clients do not tell when they close a tunnel, so it keeps its port
+  until it expires, up to 9 minutes after its last handshake.
+- **Crashes.** The server writes `{"event":"started"}` when it starts. Assignments
+  before that without a `released` record ended by then.
+- **Privacy.** The log has no client IP addresses, but together with the
+  customer database it identifies people. Only its owner can read it.
+- **Retention.** The server never deletes records. It opens the file for every
+  record, so rename it to rotate it, and delete old files when your retention
+  period ends. A `released` record has the start time too, so it is complete
+  even if the `assigned` one is already deleted.
+- **Failures.** If the file cannot be written at the start, the server does not
+  start. Later, it logs an error and keeps working without the records.
 
 ## Metrics
 

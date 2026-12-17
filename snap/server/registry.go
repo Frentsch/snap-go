@@ -16,7 +16,9 @@ package server
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -49,8 +51,8 @@ var ErrIdentityTaken = errors.New("identity is registered for another subscripti
 // does not ask for every packet, and so that the identities of a subscription
 // share one snaptun.Account with its limits. The revocation epoch changes
 // whenever an identity loses its authorization before its expiry, because
-// another identity took its key or it was registered again with an earlier
-// expiry.
+// another identity took its key, it was registered again with an earlier
+// expiry, or RemoveRevoked removed it.
 type Registry struct {
 	cfg LimitsConfig
 
@@ -69,6 +71,7 @@ type session struct {
 	expiry       time.Time
 	subscription uuid.UUID
 	account      *snaptun.Account
+	tokenKey     ed25519.PublicKey
 }
 
 // account is the account of a subscription. It exists while the subscription
@@ -128,6 +131,9 @@ type Registration struct {
 	Identity snaptun.Key
 	// Lifetime is how long the registration lasts.
 	Lifetime time.Duration
+	// TokenKey is the key that the token was signed with; see RemoveRevoked.
+	// It is nil if not known.
+	TokenKey ed25519.PublicKey
 }
 
 // Register registers an identity from now on. It reports whether the identity
@@ -156,6 +162,7 @@ func (r *Registry) Register(now time.Time, reg Registration) (bool, error) {
 		expiry:       now.Add(reg.Lifetime),
 		subscription: reg.Subscription,
 		account:      r.account(reg),
+		tokenKey:     reg.TokenKey,
 	}
 	if known && (s.expiry.Before(old.expiry) || s.account != old.account) {
 		r.epoch.Add(1)
@@ -258,6 +265,34 @@ func (r *Registry) RemoveExpired(now time.Time) {
 	}
 }
 
+// RemoveRevoked removes the registrations made with tokens whose key is not
+// one of valid, and returns their number. Their tunnels stop at once. Those
+// with an unknown key stay until they expire.
+func (r *Registry) RemoveRevoked(valid []ed25519.PublicKey) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	removed := 0
+	for id, s := range r.sessions {
+		if s.tokenKey == nil || slices.ContainsFunc(valid, func(k ed25519.PublicKey) bool {
+			return k.Equal(s.tokenKey)
+		}) {
+			continue
+		}
+		delete(r.sessions, id)
+		removed++
+	}
+	if removed > 0 {
+		for token, id := range r.keys {
+			if _, ok := r.sessions[id]; !ok {
+				delete(r.keys, token)
+			}
+		}
+		r.epoch.Add(1)
+		r.version.Add(1)
+	}
+	return removed
+}
+
 // Version returns a number that changes whenever Registrations does.
 func (r *Registry) Version() uint64 {
 	return r.version.Load()
@@ -284,6 +319,7 @@ func (r *Registry) Registrations(now time.Time) []Registration {
 			IssuedAt:     a.issued,
 			Identity:     id,
 			Lifetime:     s.expiry.Sub(now),
+			TokenKey:     s.tokenKey,
 		})
 	}
 	return regs

@@ -145,6 +145,12 @@ type ServerConfig struct {
 	// called exactly once for every address that Assign returned, also if
 	// the handshake fails after Assign. It must not call the server.
 	OnRemove func(peer Peer)
+	// OnAccount is called when a tunnel is established for an account, and
+	// when a later handshake finds that its identity belongs to another one.
+	// It comes after Assign and before OnRemove for the tunnel, but not for
+	// tunnels without an account. It is called with the server locked: it
+	// must not call the server, and handshakes wait for it.
+	OnAccount func(peer Peer, account *Account)
 	// PresharedKey is the WireGuard PSK. The SNAP data plane uses none,
 	// which is the zero key.
 	PresharedKey Key
@@ -874,6 +880,9 @@ func (s *Server) handleInit(conn *udpsock.Conn, pkt []byte, from netip.AddrPort)
 	}
 	t.sessions.Store(next)
 	t.mu.Unlock()
+	if account != nil && (!t.counted || t.account != account.ID()) && s.cfg.OnAccount != nil {
+		s.cfg.OnAccount(t.peer, account)
+	}
 	s.count(t, account)
 	if fresh {
 		s.tunnels.Store(from, t)

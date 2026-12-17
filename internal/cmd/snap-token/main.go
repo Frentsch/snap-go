@@ -70,6 +70,10 @@ func runSign(args []string) error {
 		"direction's, or if neither is set, the SNAP's default)")
 	down := fs.Float64("down", 0, "rate to the client in Mbit/s (default as for -up)")
 	tunnels := fs.Uint("tunnels", 0, "number of tunnels (default the SNAP's default)")
+	var h header
+	fs.StringVar(&h.audience, "audience", server.Audience, "audience, as tokens.audience of the SNAP")
+	fs.StringVar(&h.issuer, "issuer", "snap-token", "issuer, one of tokens.issuers of the SNAP")
+	fs.StringVar(&h.keyID, "key-id", "", "key ID in the SNAP's JWKS (default none)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -105,7 +109,12 @@ func runSign(args []string) error {
 	if *tunnels > 0 {
 		limits["tunnels"] = uint64(*tunnels)
 	}
-	return sign(fs.Arg(0), validity, sub, limits)
+	return sign(fs.Arg(0), validity, h, sub, limits)
+}
+
+// header is what identifies the issuer, its key and the SNAP in a token.
+type header struct {
+	issuer, audience, keyID string
 }
 
 func keygen(dir string) error {
@@ -129,7 +138,7 @@ func keygen(dir string) error {
 		pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}), 0o644)
 }
 
-func sign(keyFile string, validity time.Duration, subscription uuid.UUID,
+func sign(keyFile string, validity time.Duration, h header, subscription uuid.UUID,
 	limits map[string]uint64) error {
 
 	b, err := os.ReadFile(keyFile)
@@ -152,7 +161,7 @@ func sign(keyFile string, validity time.Duration, subscription uuid.UUID,
 	_, _ = rand.Read(id[:])
 	now := time.Now()
 	claims := map[string]any{
-		"ver": 1, "iss": "snap-token", "aud": "snap",
+		"ver": 1, "iss": h.issuer, "aud": h.audience,
 		"iat": now.Unix(), "nbf": now.Unix(), "exp": now.Add(validity).Unix(),
 		"jti":   fmt.Sprintf("%x", id),
 		"pssid": base64.RawURLEncoding.EncodeToString(append([]byte{0}, subscription[:]...)),
@@ -164,7 +173,11 @@ func sign(keyFile string, validity time.Duration, subscription uuid.UUID,
 		j, _ := json.Marshal(v)
 		return base64.RawURLEncoding.EncodeToString(j)
 	}
-	msg := enc(map[string]string{"alg": "EdDSA", "typ": "JWT"}) + "." + enc(claims)
+	jwtHeader := map[string]string{"alg": "EdDSA", "typ": "JWT"}
+	if h.keyID != "" {
+		jwtHeader["kid"] = h.keyID
+	}
+	msg := enc(jwtHeader) + "." + enc(claims)
 	fmt.Println(msg + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte(msg))))
 	return nil
 }

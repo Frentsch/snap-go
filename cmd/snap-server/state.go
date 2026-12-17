@@ -60,6 +60,9 @@ type registration struct {
 	UpBPS    uint64    `json:"up_bps,omitempty"`
 	DownBPS  uint64    `json:"down_bps,omitempty"`
 	Tunnels  int       `json:"tunnels,omitempty"`
+	// TokenKey is the public key that verified the token. Files of earlier
+	// versions do not have it.
+	TokenKey []byte `json:"token_key,omitempty"`
 }
 
 type portState struct {
@@ -146,6 +149,7 @@ func (s *stateSaver) restore(now time.Time) error {
 			IssuedAt:     r.IssuedAt,
 			Identity:     id,
 			Lifetime:     lifetime,
+			TokenKey:     r.TokenKey,
 		}); err != nil {
 			return err
 		}
@@ -233,6 +237,7 @@ func (s *stateSaver) save(now time.Time) error {
 			UpBPS:        r.Limits.UpBPS,
 			DownBPS:      r.Limits.DownBPS,
 			Tunnels:      r.Limits.Tunnels,
+			TokenKey:     r.TokenKey,
 		})
 	}
 	for _, a := range s.gateway.Assignments(now) {

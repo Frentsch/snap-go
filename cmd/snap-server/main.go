@@ -100,13 +100,6 @@ func run(ctx context.Context, cfgPath string) error {
 	if err != nil {
 		return err
 	}
-	verifier, jwks, err := newVerifier(cfg, logger)
-	if err != nil {
-		return err
-	}
-	if jwks != nil {
-		defer jwks.Close()
-	}
 
 	// Gateway and tunnel server.
 	gw, err := newGateway(cfg, topo, logger)
@@ -128,6 +121,18 @@ func run(ctx context.Context, cfgPath string) error {
 	if err != nil {
 		return err
 	}
+	// After restoring the state, to remove registrations with revoked keys.
+	verifier, jwks, err := newVerifier(cfg, registry, logger)
+	if err != nil {
+		return err
+	}
+	if jwks != nil {
+		defer jwks.Close()
+	}
+	addresses, err := openAddressLog(cfg.AddressLog, topo.IA, logger)
+	if err != nil {
+		return err
+	}
 	tunAddr, err := net.ResolveUDPAddr("udp", cfg.Tunnel.Listen)
 	if err != nil {
 		return fmt.Errorf("tunnel.listen: %w", err)
@@ -137,7 +142,11 @@ func run(ctx context.Context, cfgPath string) error {
 		Authorizer: registry,
 		Assign:     gw.Assign,
 		OnPackets:  gw.HandlePackets,
-		OnRemove:   gw.Remove,
+		OnRemove: func(peer snaptun.Peer) {
+			addresses.released(peer) // before the gateway reuses the port
+			gw.Remove(peer)
+		},
+		OnAccount:  addresses.assigned,
 		Sockets:    cfg.Tunnel.Sockets,
 		ReadBuffer: cfg.Tunnel.ReadBuffer,
 	})
@@ -239,10 +248,16 @@ func setupLogging(level string) (*slog.Logger, error) {
 	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: l})), nil
 }
 
-func newVerifier(cfg *config, logger *slog.Logger) (*server.Verifier, *server.JWKSStore,
-	error) {
+// newVerifier creates the token verifier. It keeps the registry free of
+// registrations whose token key is no longer valid.
+func newVerifier(cfg *config, registry *server.Registry, logger *slog.Logger) (*server.Verifier,
+	*server.JWKSStore, error) {
 
-	var vc server.VerifierConfig
+	vc := server.VerifierConfig{
+		Audience:    cfg.Tokens.Audience,
+		Issuers:     cfg.Tokens.Issuers,
+		RequireRate: cfg.Tokens.RequireRate,
+	}
 	pemKey, source := []byte(cfg.Tokens.PublicKey), "tokens.public_key"
 	if cfg.Tokens.PublicKeyFile != "" {
 		var err error
@@ -258,13 +273,26 @@ func newVerifier(cfg *config, logger *slog.Logger) (*server.Verifier, *server.JW
 		}
 		vc.StaticKey = ed25519.PublicKey(key)
 	}
+	removeRevoked := func(keys []ed25519.PublicKey) {
+		if vc.StaticKey != nil {
+			keys = append(keys, vc.StaticKey)
+		}
+		if n := registry.RemoveRevoked(keys); n > 0 {
+			logger.Info("Removed registrations whose token key is no longer valid",
+				"identities", n)
+		}
+	}
 	if cfg.Tokens.JWKSURL != "" {
 		store, err := server.NewJWKSStore(cfg.Tokens.JWKSURL,
-			time.Duration(cfg.Tokens.JWKSRefresh), server.WithJWKSLogger(logger))
+			time.Duration(cfg.Tokens.JWKSRefresh), server.WithJWKSLogger(logger),
+			server.WithJWKSOnUpdate(removeRevoked))
 		if err != nil {
 			return nil, nil, err
 		}
 		vc.JWKS = store
+	} else {
+		// The static key may have changed since the state was saved.
+		removeRevoked(nil)
 	}
 	v, err := server.NewVerifier(vc)
 	if err != nil {

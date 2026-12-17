@@ -297,3 +297,43 @@ func TestServerTunnelExpiryUncounts(t *testing.T) {
 	assert.Empty(t, s.accounts)
 	s.mu.Unlock()
 }
+
+// TestServerOnAccount checks when the server reports the account of a tunnel.
+func TestServerOnAccount(t *testing.T) {
+	id, plain := newID(t), newID(t)
+	auth := accountAuth(NewAccount("a", AccountConfig{}), id)
+	auth.set(plain.Public, time.Now().Add(time.Hour)) // has no account
+	type event struct {
+		peer    Peer
+		account string
+	}
+	events := make(chan event, 16)
+	s := startServer(t, auth, func(c *ServerConfig) {
+		c.OnAccount = func(p Peer, a *Account) { events <- event{p, a.ID()} }
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := dialServer(t, ctx, s, plain, nil, Timers{})
+	require.NoError(t, err)
+	assert.Empty(t, events)
+
+	var local *net.UDPAddr
+	handshake := func() {
+		tun, err := dialServer(t, ctx, s, id, local, Timers{})
+		require.NoError(t, err)
+		local = tun.Conn().LocalAddr().(*net.UDPAddr)
+		require.NoError(t, tun.Close())
+	}
+	handshake()
+	e := <-events
+	assert.Equal(t, "a", e.account)
+	assert.Equal(t, local.AddrPort(), e.peer.Assigned)
+	handshake()
+	assert.Empty(t, events, "the account is the same")
+
+	auth.mu.Lock()
+	auth.accounts[id.Public] = NewAccount("b", AccountConfig{})
+	auth.mu.Unlock()
+	handshake()
+	assert.Equal(t, event{e.peer, "b"}, <-events)
+}

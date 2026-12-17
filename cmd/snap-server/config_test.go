@@ -124,7 +124,7 @@ func TestSampleConfigs(t *testing.T) {
 			c, err := loadConfig(writeConfig(t, content))
 			require.NoError(t, err)
 			assert.NotEmpty(t, c.Tokens.PublicKey)
-			v, jwks, err := newVerifier(c, slog.New(slog.DiscardHandler))
+			v, jwks, err := newVerifier(c, server.NewRegistry(), slog.New(slog.DiscardHandler))
 			require.NoError(t, err)
 			assert.NotNil(t, v)
 			assert.Nil(t, jwks)
@@ -143,6 +143,7 @@ func TestLoadConfigErrors(t *testing.T) {
 		"bad jwks interval": replace(validConfig, "[tokens]", "[tokens]\njwks_refresh = \"soon\""),
 		"two static keys": replace(validConfig, "[tokens]",
 			"[tokens]\npublic_key = \"a\"\npublic_key_file = \"b\""),
+		"empty issuer":     replace(validConfig, "[tokens]", "[tokens]\nissuers = [\"\"]"),
 		"negative rate":    validConfig + "[limits]\ndefault_rate_mbps = -2",
 		"negative tunnels": validConfig + "[limits]\ndefault_tunnels = -2",
 		"negative burst":   validConfig + "[limits]\nburst = \"-1s\"",

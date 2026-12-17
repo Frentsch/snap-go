@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -151,6 +152,7 @@ func TestStateSavedPeriodically(t *testing.T) {
 	_, err = s.registry.Register(time.Now(), server.Registration{
 		TokenID: "jti", Subscription: sub, Identity: snaptun.Key{1}, Lifetime: time.Hour,
 		IssuedAt: time.Unix(1000, 0), Limits: snaptun.Limits{UpBPS: 5, DownBPS: 6, Tunnels: 7},
+		TokenKey: ed25519.PublicKey("key"),
 	})
 	require.NoError(t, err)
 
@@ -169,6 +171,7 @@ func TestStateSavedPeriodically(t *testing.T) {
 	assert.Equal(t, snaptun.Key{1}, r.Identity)
 	assert.Equal(t, snaptun.Limits{UpBPS: 5, DownBPS: 6, Tunnels: 7}, r.Limits)
 	assert.True(t, r.IssuedAt.Equal(time.Unix(1000, 0)))
+	assert.Equal(t, ed25519.PublicKey("key"), r.TokenKey)
 	assert.InDelta(t, time.Hour, r.Lifetime, float64(10*time.Second))
 
 	info, err := os.Stat(path)

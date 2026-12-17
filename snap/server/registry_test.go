@@ -15,6 +15,7 @@
 package server_test
 
 import (
+	"crypto/ed25519"
 	"testing"
 	"time"
 
@@ -188,6 +189,42 @@ func TestRegistrySubscriptions(t *testing.T) {
 	assert.Equal(t, subB.String(), r.Accounts()[0].ID())
 }
 
+// TestRegistryRemoveRevoked checks that revoking a token key ends the
+// registrations made with it, until a token of another key renews them.
+func TestRegistryRemoveRevoked(t *testing.T) {
+	now := time.Now()
+	k1, k2 := newSigner(t).pub, newSigner(t).pub
+	r := server.NewRegistry()
+	reg := func(token string, id byte, key ed25519.PublicKey) server.Registration {
+		return server.Registration{TokenID: token, Subscription: uuid.UUID{id}, Identity: ident(id),
+			Lifetime: time.Hour, TokenKey: key}
+	}
+	for _, reg := range []server.Registration{
+		reg("a", 1, k1), reg("b", 2, k2), reg("c", 3, nil), reg("d", 4, k1), reg("e", 4, k2),
+	} {
+		_, err := r.Register(now, reg)
+		require.NoError(t, err)
+	}
+	epoch, version := r.RevocationEpoch(), r.Version()
+	assert.Zero(t, r.RemoveRevoked([]ed25519.PublicKey{k2, k1}))
+	assert.Equal(t, epoch, r.RevocationEpoch())
+	assert.Equal(t, version, r.Version())
+
+	assert.Equal(t, 1, r.RemoveRevoked([]ed25519.PublicKey{k2}))
+	assert.NotEqual(t, epoch, r.RevocationEpoch(), "open tunnels must notice")
+	assert.NotEqual(t, version, r.Version())
+	assert.False(t, r.Authorized(now, ident(1)))
+	assert.True(t, r.Authorized(now, ident(2)))
+	assert.True(t, r.Authorized(now, ident(3)), "the key is not known")
+	assert.True(t, r.Authorized(now, ident(4)), "renewed with another key")
+	assert.Len(t, r.Registrations(now), 3)
+
+	fresh, err := r.Register(now, reg("f", 1, k2))
+	require.NoError(t, err)
+	assert.True(t, fresh)
+	assert.True(t, r.Authorized(now, ident(1)))
+}
+
 // TestRegistryRegistrations moves registrations to a new registry, as a
 // restart does.
 func TestRegistryRegistrations(t *testing.T) {
@@ -198,7 +235,8 @@ func TestRegistryRegistrations(t *testing.T) {
 	regs := []server.Registration{
 		{TokenID: "a1", Subscription: uuid.New(), Identity: ident(1), Lifetime: time.Minute,
 			IssuedAt: now.Add(-time.Minute), Limits: snaptun.Limits{UpBPS: 7, DownBPS: 8}},
-		{TokenID: "b1", Subscription: uuid.New(), Identity: ident(2), Lifetime: time.Hour},
+		{TokenID: "b1", Subscription: uuid.New(), Identity: ident(2), Lifetime: time.Hour,
+			TokenKey: newSigner(t).pub},
 	}
 	version := old.Version()
 	for _, reg := range regs {
