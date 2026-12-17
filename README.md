@@ -558,9 +558,9 @@ needs the same line in its own `go.mod`.
 To build against a local scion checkout, use a `go.work` file or, for the
 deployment binaries, `SCION_DIR=/path/to/scion deploy/build.sh`.
 
-The interoperability test against Anapaya's Rust SNAP (PocketSCION) runs when
-`SNAP_INTEROP_ENDHOST_API` and `SNAP_INTEROP_AA` are set; see
-`snap/interop_test.go`.
+The interoperability tests with Anapaya's scion-sdk, our client with its SNAP
+and its client with our SNAP, are in [`interop/`](interop/README.md). CI runs
+them against the latest release and the `main` branch of scion-sdk.
 
 ## Deploy a SNAP
 

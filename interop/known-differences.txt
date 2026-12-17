@@ -1,0 +1,22 @@
+# Differences between our protobuf definitions and those of scion-sdk that
+# are known to be harmless. check-protos.sh fails for every other one.
+# "From ours to theirs ... was deleted" means that only we have it.
+
+# Our copy of the endhost API follows scionproto, which has more than
+# scion-sdk. The new fields are optional and describe the UDP underlay, which
+# our server does not announce. Our client works without them.
+from ours to theirs: Previously present field "2" with name "local_ases" on message "UdpUnderlay" was deleted.
+from ours to theirs: Previously present field "4" with name "direct_ports" on message "Router" was deleted.
+from ours to theirs: Previously present message "LocalAs" was deleted from package "scion.endhost.v1".
+from ours to theirs: Previously present message "Router.PortRange" was deleted from package "scion.endhost.v1".
+
+# ListPaths, which our server does not implement. The client of scion-sdk does
+# not call it.
+from theirs to ours: Previously present service "PathService" was deleted from package "scion.endhost.v1".
+
+# scionproto's path segments, which both sides only pass on: an optional
+# extension, and a message that has another name but the same fields.
+from ours to theirs: Previously present field "3" with name "discovery" on message "PathSegmentExtensions" was deleted.
+from ours to theirs: Previously present message "DiscoveryExtension" was deleted from package "proto.control_plane.v1".
+from ours to theirs: Previously present message "HeaderAndBody" was deleted from package "proto.crypto.v1".
+from theirs to ours: Previously present message "HeaderAndBodyInternal" was deleted from package "proto.crypto.v1".

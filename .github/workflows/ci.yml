@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: test -z "$(gofmt -l . | tee /dev/stderr)"
+      - run: go mod tidy -diff
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go test -race ./...
+      - name: Generated code is up to date
+        run: |
+          go install github.com/bufbuild/buf/cmd/buf@v1.53.0
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.9
+          go install connectrpc.com/connect/cmd/protoc-gen-connect-go@v1.19.0
+          buf lint
+          buf generate
+          test -z "$(git status --porcelain gen | tee /dev/stderr)"
