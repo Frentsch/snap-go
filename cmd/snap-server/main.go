@@ -167,6 +167,8 @@ func run(ctx context.Context, cfgPath string) error {
 		DataPlane: server.StaticDataPlane{
 			Address:   netip.MustParseAddrPort(cfg.Tunnel.Address),
 			StaticKey: id.Public,
+			// Anapaya's Rust client refuses a SNAP that leaves this out.
+			TunControlAddress: cfg.Control.URL,
 		},
 		Logger: logger,
 	})

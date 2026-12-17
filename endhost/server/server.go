@@ -90,7 +90,8 @@ func (s *service) ListUnderlays(ctx context.Context,
 	req *connect.Request[pb.ListUnderlaysRequest],
 ) (*connect.Response[pb.ListUnderlaysResponse], error) {
 
-	if req.Msg.IsdAs != nil && addr.IA(req.Msg.GetIsdAs()) != s.cfg.IA {
+	// Zero, which Anapaya's client sends, stands for every local AS.
+	if !matches(addr.IA(req.Msg.GetIsdAs()), s.cfg.IA) {
 		return connect.NewResponse(&pb.ListUnderlaysResponse{}), nil
 	}
 	return connect.NewResponse(&pb.ListUnderlaysResponse{
@@ -99,6 +100,13 @@ func (s *service) ListUnderlays(ctx context.Context,
 			IsdAses: []uint64{uint64(s.cfg.IA)},
 		}}},
 	}), nil
+}
+
+// matches reports whether ia is in pattern, in which an ISD or AS of zero is a
+// wildcard.
+func matches(pattern, ia addr.IA) bool {
+	return (pattern.ISD() == 0 || pattern.ISD() == ia.ISD()) &&
+		(pattern.AS() == 0 || pattern.AS() == ia.AS())
 }
 
 // ListSegments gets the segments that the combinator needs for paths from

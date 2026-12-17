@@ -57,8 +57,9 @@ type DataPlane struct {
 	// StaticKey is the static public key of the tunnel server.
 	StaticKey snaptun.Key
 	// TunControlAddress is the address or URL of the control plane where
-	// clients register their identity for this data plane. If empty, clients
-	// use the control plane they asked.
+	// clients register their identity for this data plane. If empty, the Go
+	// and Java clients use the control plane they asked, but Anapaya's Rust
+	// client (scion-stack) fails: set it to support that one.
 	TunControlAddress string
 }
 

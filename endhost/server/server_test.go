@@ -166,17 +166,22 @@ func TestListSegmentsCoreAndLocal(t *testing.T) {
 func TestListUnderlays(t *testing.T) {
 	underlays, _ := start(t, server.Config{IA: ia111, SnapControlURL: "http://snap:1",
 		Lookup: &fakeLookup{}})
-	rep, err := underlays.ListUnderlays(context.Background(),
-		connect.NewRequest(&pb.ListUnderlaysRequest{}))
-	require.NoError(t, err)
-	assert.Nil(t, rep.Msg.Udp)
-	require.Len(t, rep.Msg.GetSnap().GetSnaps(), 1)
-	snap := rep.Msg.GetSnap().GetSnaps()[0]
-	assert.Equal(t, "http://snap:1", snap.Address)
-	assert.Equal(t, []uint64{uint64(ia111)}, snap.IsdAses)
+	// Anapaya's client sends zero for all local ASes, and ours leaves the field
+	// out.
+	zero, isd, own := uint64(0), uint64(addr.MustIAFrom(ia111.ISD(), 0)), uint64(ia111)
+	for _, isdAs := range []*uint64{nil, &zero, &isd, &own} {
+		rep, err := underlays.ListUnderlays(context.Background(),
+			connect.NewRequest(&pb.ListUnderlaysRequest{IsdAs: isdAs}))
+		require.NoError(t, err)
+		assert.Nil(t, rep.Msg.Udp)
+		require.Len(t, rep.Msg.GetSnap().GetSnaps(), 1)
+		snap := rep.Msg.GetSnap().GetSnaps()[0]
+		assert.Equal(t, "http://snap:1", snap.Address)
+		assert.Equal(t, []uint64{uint64(ia111)}, snap.IsdAses)
+	}
 
 	other := uint64(ia120)
-	rep, err = underlays.ListUnderlays(context.Background(),
+	rep, err := underlays.ListUnderlays(context.Background(),
 		connect.NewRequest(&pb.ListUnderlaysRequest{IsdAs: &other}))
 	require.NoError(t, err)
 	assert.Nil(t, rep.Msg.Snap)
