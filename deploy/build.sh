@@ -9,7 +9,8 @@
 #
 # Environment:
 #   GO         Go binary (default: go on PATH, else the SDK that Bazel
-#              downloaded for a scion checkout next to the repository)
+#              downloaded for the scion checkout in SCION_DIR, ../scion or
+#              ../../hummingbird/scion)
 #   SCION_DIR  scion checkout to build against, as it is checked out (default:
 #              none, the version in go.mod). scion-snap needs the snet underlay
 #              hook.
@@ -20,9 +21,14 @@ repo="$(cd "$(dirname "$0")/.." && pwd)"
 out="$(realpath -m "${1:-$repo/dist}")"
 
 go="${GO:-$(command -v go || true)}"
-if [ -z "$go" ] && [ -d "$repo/../scion" ] && command -v bazel >/dev/null; then
-    base="$(cd "$repo/../scion" && bazel info output_base 2>/dev/null || true)"
-    go="$(compgen -G "$base/external/*go_sdk*/bin/go" | head -n 1 || true)"
+if [ -z "$go" ] && command -v bazel >/dev/null; then
+    for dir in "${SCION_DIR:-}" "$repo/../scion" "$repo/../../hummingbird/scion"; do
+        [ -n "$dir" ] && [ -d "$dir" ] || continue
+        base="$(cd "$dir" && bazel info output_base 2>/dev/null || true)"
+        [ -n "$base" ] || continue
+        go="$(compgen -G "$base/external/*go_sdk*/bin/go" | head -n 1 || true)"
+        [ -z "$go" ] || break
+    done
 fi
 if [ -z "$go" ]; then
     echo "No Go found; set GO." >&2

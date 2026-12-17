@@ -1,0 +1,84 @@
+name: Interop
+
+# Tests that our client works with Anapaya's SNAP and that our SNAP works with
+# Anapaya's client; see interop/README.md. Every run takes the scion-sdk of
+# that moment, so a run can fail without a change here. Run it again by hand to
+# check for changes in scion-sdk.
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  interop:
+    name: scion-sdk ${{ matrix.sdk }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # The latest release is what others use; main shows what is coming.
+        sdk: [release, main]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Find the scion-sdk version
+        id: sdk
+        env:
+          SDK: ${{ matrix.sdk }}
+        run: |
+          ref=main
+          if [ "$SDK" = release ]; then
+            ref="$(git ls-remote --tags --refs https://github.com/Anapaya/scion-sdk |
+              sed 's|.*refs/tags/||' | grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)"
+          fi
+          echo "ref=$ref" >>"$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: Anapaya/scion-sdk
+          ref: ${{ steps.sdk.outputs.ref }}
+          path: scion-sdk
+          persist-credentials: false
+      - name: Report the scion-sdk version
+        run: git -C scion-sdk log -1 --format="scion-sdk $REF, commit %H of %cs" | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          REF: ${{ steps.sdk.outputs.ref }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install the tools
+        run: |
+          go install github.com/bufbuild/buf/cmd/buf@v1.53.0
+          # For scionproto's topology generator, in the versions that it pins.
+          pip install plumbum==1.6.9 pyyaml==6.0.1 toml==0.10.2
+
+      # The later tests run even if an earlier one fails, to show all problems.
+      - name: API definitions match
+        run: interop/check-protos.sh scion-sdk
+
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !cancelled() }}
+        with:
+          workspaces: scion-sdk
+          key: ${{ matrix.sdk }}
+      - name: Build Anapaya's client and servers
+        id: build
+        if: ${{ !cancelled() }}
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: interop/build-sdk.sh scion-sdk
+      - name: Our client with Anapaya's servers
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: interop/go-client.sh scion-sdk/target/debug/examples/pocketscion_network
+      - name: Anapaya's client with our server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: interop/go-server.sh scion-sdk/target/debug/examples/stack_client

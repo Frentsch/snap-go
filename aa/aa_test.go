@@ -213,12 +213,12 @@ func TestNewTokenSourceValidity(t *testing.T) {
 	f := &fakeAA{validity: time.Hour}
 	c := f.start(t)
 	ts, err := NewTokenSource(context.Background(), c, testAPIKey,
-		WithValidity(15*time.Minute))
+		WithValidity(2*time.Minute))
 	require.NoError(t, err)
 	defer ts.Close()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	assert.Equal(t, int32(900), f.requests[0].RequestedValidity)
+	assert.Equal(t, int32(120), f.requests[0].RequestedValidity)
 }
 
 func TestNewTokenSourceDefaultDeviceID(t *testing.T) {

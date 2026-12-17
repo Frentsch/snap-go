@@ -100,13 +100,6 @@ func run(ctx context.Context, cfgPath string) error {
 	if err != nil {
 		return err
 	}
-	verifier, jwks, err := newVerifier(cfg, logger)
-	if err != nil {
-		return err
-	}
-	if jwks != nil {
-		defer jwks.Close()
-	}
 
 	// Gateway and tunnel server.
 	gw, err := newGateway(cfg, topo, logger)
@@ -121,8 +114,25 @@ func run(ctx context.Context, cfgPath string) error {
 				cfg.Gateway.Address, gateway.EndhostPort, err)
 		}
 	}
-	registry := server.NewRegistry()
+	registry := server.NewRegistry(server.WithLimits(cfg.limits()))
 	go registry.RemoveExpiredEvery(ctx, registryCleanup)
+	// Restore the state before the first handshake.
+	saver, err := openState(cfg.StateFile, registry, gw, logger)
+	if err != nil {
+		return err
+	}
+	// After restoring the state, to remove registrations with revoked keys.
+	verifier, jwks, err := newVerifier(cfg, registry, logger)
+	if err != nil {
+		return err
+	}
+	if jwks != nil {
+		defer jwks.Close()
+	}
+	addresses, err := openAddressLog(cfg.AddressLog, topo.IA, logger)
+	if err != nil {
+		return err
+	}
 	tunAddr, err := net.ResolveUDPAddr("udp", cfg.Tunnel.Listen)
 	if err != nil {
 		return fmt.Errorf("tunnel.listen: %w", err)
@@ -132,7 +142,11 @@ func run(ctx context.Context, cfgPath string) error {
 		Authorizer: registry,
 		Assign:     gw.Assign,
 		OnPackets:  gw.HandlePackets,
-		OnRemove:   gw.Remove,
+		OnRemove: func(peer snaptun.Peer) {
+			addresses.released(peer) // before the gateway reuses the port
+			gw.Remove(peer)
+		},
+		OnAccount:  addresses.assigned,
 		Sockets:    cfg.Tunnel.Sockets,
 		ReadBuffer: cfg.Tunnel.ReadBuffer,
 	})
@@ -141,6 +155,9 @@ func run(ctx context.Context, cfgPath string) error {
 	}
 	defer tun.Close()
 	gw.SetWriter(tun)
+	// Deferred after tun.Close, so that it runs before: closing removes the
+	// tunnels, and the state must have them.
+	defer saver.close()
 
 	// Control plane and endhost API.
 	mux := http.NewServeMux()
@@ -150,6 +167,8 @@ func run(ctx context.Context, cfgPath string) error {
 		DataPlane: server.StaticDataPlane{
 			Address:   netip.MustParseAddrPort(cfg.Tunnel.Address),
 			StaticKey: id.Public,
+			// Anapaya's Rust client refuses a SNAP that leaves this out.
+			TunControlAddress: cfg.Control.URL,
 		},
 		Logger: logger,
 	})
@@ -171,7 +190,20 @@ func run(ctx context.Context, cfgPath string) error {
 		// The Rust SNAP times out control plane requests after 30 s.
 		WriteTimeout: 30 * time.Second,
 	}
-	errc := make(chan error, 1)
+	errc := make(chan error, 2)
+	if cfg.Metrics.Listen != "" {
+		// A server of its own, because the metrics are not for clients.
+		ln, err := net.Listen("tcp", cfg.Metrics.Listen)
+		if err != nil {
+			return fmt.Errorf("metrics.listen: %w", err)
+		}
+		metricsServer := &http.Server{
+			Handler:           metricsHandler(registry, gw, tun),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		defer metricsServer.Close()
+		go func() { errc <- metricsServer.Serve(ln) }()
+	}
 	go func() {
 		if cfg.Control.TLSCert != "" {
 			errc <- httpServer.ListenAndServeTLS(cfg.Control.TLSCert, cfg.Control.TLSKey)
@@ -188,7 +220,7 @@ func run(ctx context.Context, cfgPath string) error {
 	select {
 	case <-ctx.Done():
 	case err := <-errc:
-		return fmt.Errorf("control plane server: %w", err)
+		return fmt.Errorf("HTTP server: %w", err)
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -196,7 +228,10 @@ func run(ctx context.Context, cfgPath string) error {
 	c := gw.Counters()
 	logger.Info("SNAP stopped", "from_clients", c.FromClients.Load(),
 		"to_clients", c.ToClients.Load(), "dropped_policy", c.DroppedPolicy.Load(),
-		"dropped_no_route", c.DroppedNoRoute.Load(), "dropped_send", c.DroppedSend.Load())
+		"dropped_no_route", c.DroppedNoRoute.Load(), "dropped_from_clients", c.DroppedFromClients.Load(),
+		"dropped_to_clients", c.DroppedToClients.Load(),
+		"dropped_rate_from_clients", tun.Counters().DroppedRate.Load(),
+		"dropped_rate_to_clients", c.DroppedLimit.Load())
 	return nil
 }
 
@@ -215,10 +250,16 @@ func setupLogging(level string) (*slog.Logger, error) {
 	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: l})), nil
 }
 
-func newVerifier(cfg *config, logger *slog.Logger) (*server.Verifier, *server.JWKSStore,
-	error) {
+// newVerifier creates the token verifier. It keeps the registry free of
+// registrations whose token key is no longer valid.
+func newVerifier(cfg *config, registry *server.Registry, logger *slog.Logger) (*server.Verifier,
+	*server.JWKSStore, error) {
 
-	var vc server.VerifierConfig
+	vc := server.VerifierConfig{
+		Audience:    cfg.Tokens.Audience,
+		Issuers:     cfg.Tokens.Issuers,
+		RequireRate: cfg.Tokens.RequireRate,
+	}
 	pemKey, source := []byte(cfg.Tokens.PublicKey), "tokens.public_key"
 	if cfg.Tokens.PublicKeyFile != "" {
 		var err error
@@ -234,13 +275,26 @@ func newVerifier(cfg *config, logger *slog.Logger) (*server.Verifier, *server.JW
 		}
 		vc.StaticKey = ed25519.PublicKey(key)
 	}
+	removeRevoked := func(keys []ed25519.PublicKey) {
+		if vc.StaticKey != nil {
+			keys = append(keys, vc.StaticKey)
+		}
+		if n := registry.RemoveRevoked(keys); n > 0 {
+			logger.Info("Removed registrations whose token key is no longer valid",
+				"identities", n)
+		}
+	}
 	if cfg.Tokens.JWKSURL != "" {
 		store, err := server.NewJWKSStore(cfg.Tokens.JWKSURL,
-			time.Duration(cfg.Tokens.JWKSRefresh), server.WithJWKSLogger(logger))
+			time.Duration(cfg.Tokens.JWKSRefresh), server.WithJWKSLogger(logger),
+			server.WithJWKSOnUpdate(removeRevoked))
 		if err != nil {
 			return nil, nil, err
 		}
 		vc.JWKS = store
+	} else {
+		// The static key may have changed since the state was saved.
+		removeRevoked(nil)
 	}
 	v, err := server.NewVerifier(vc)
 	if err != nil {

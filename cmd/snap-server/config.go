@@ -19,9 +19,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +31,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 
 	"github.com/frentsch/snap-go/snap/gateway"
+	"github.com/frentsch/snap-go/snap/server"
 	"github.com/frentsch/snap-go/snap/snaptun"
 )
 
@@ -39,6 +42,16 @@ type config struct {
 	Topology string `toml:"topology"`
 	// LogLevel is debug, info, warn or error. The default is info.
 	LogLevel string `toml:"log_level"`
+	// StateFile keeps the registered identities and the ports of the tunnels
+	// across restarts, so that clients can continue with the address that
+	// they had. The directory must exist and be writable. By default, a
+	// restart loses them.
+	StateFile string `toml:"state_file"`
+	// AddressLog is a file that records which subscription had which SCION
+	// address and port, from when to when, one JSON object per line. The
+	// server only appends to it; the operator must delete old records. The
+	// default is no such log.
+	AddressLog string `toml:"address_log"`
 
 	Tunnel struct {
 		// Listen is the UDP address of the tunnel server.
@@ -95,12 +108,52 @@ type config struct {
 		PublicKey string `toml:"public_key"`
 		// PublicKeyFile is the file of a static Ed25519 public key in PEM.
 		PublicKeyFile string `toml:"public_key_file"`
-		// JWKSURL is the URL of a JWK set.
+		// JWKSURL is the URL of a JWK set, for tokens with a key ID. With
+		// only this key source, tokens without a key ID are rejected. When a
+		// key disappears from the set, its tokens and the registrations made
+		// with them end.
 		JWKSURL string `toml:"jwks_url"`
-		// JWKSRefresh is how often the JWK set is fetched. The default is
-		// 10m.
+		// JWKSRefresh is how often the JWK set is fetched, and so how long a
+		// removed key can stay valid. The default is 10m.
 		JWKSRefresh duration `toml:"jwks_refresh"`
+		// Audience is the audience ("aud") that tokens must have, such as an
+		// ID of this SNAP, so that tokens for other SNAPs are not valid here.
+		// By default, a token must have the audience "snap", if it has one.
+		Audience string `toml:"audience"`
+		// Issuers are the accepted issuers ("iss"). By default, the issuer
+		// is not checked.
+		Issuers []string `toml:"issuers"`
+		// RequireRate rejects tokens that set no rate in "snap_limits",
+		// instead of applying limits.default_rate_mbps.
+		RequireRate bool `toml:"require_rate"`
 	} `toml:"tokens"`
+
+	// Limits apply to each subscription (purchase), which the token's "pssid"
+	// identifies: all tunnels of all its identities together. Tokens can set
+	// the rates and the number of tunnels in their "snap_limits" claim.
+	Limits struct {
+		// DefaultRateMbps is the rate in Mbit/s in each direction for tokens
+		// that set none. The default is 10; -1 means no limit.
+		DefaultRateMbps float64 `toml:"default_rate_mbps"`
+		// DefaultTunnels is the number of tunnels for tokens that set none.
+		// Every SCION socket of a client needs a tunnel. The default is 32;
+		// -1 means no limit.
+		DefaultTunnels int `toml:"default_tunnels"`
+		// Burst is how long an idle subscription can exceed its rate: it can
+		// send what the rate allows in this time at once. The default is 1s.
+		Burst duration `toml:"burst"`
+		// MinPacket is the number of bytes that smaller packets count as. The
+		// default is 256; -1 counts actual sizes.
+		MinPacket int `toml:"min_packet"`
+	} `toml:"limits"`
+
+	Metrics struct {
+		// Listen is the TCP address of an HTTP server with Prometheus metrics
+		// at /metrics. They include the usage of each subscription, and the
+		// server asks for no token: use an address that only the operator can
+		// reach. The default is no metrics.
+		Listen string `toml:"listen"`
+	} `toml:"metrics"`
 
 	EndhostAPI struct {
 		// Enabled serves an interim endhost API (ListUnderlays, ListSegments)
@@ -111,6 +164,12 @@ type config struct {
 		ControlService string `toml:"control_service"`
 	} `toml:"endhost_api"`
 }
+
+// Defaults of limits.default_rate_mbps and limits.default_tunnels.
+const (
+	defaultRateMbps = 10
+	defaultTunnels  = 32
+)
 
 // duration is a time.Duration in TOML as a string such as "10m".
 type duration time.Duration
@@ -160,6 +219,9 @@ func (c *config) validate() error {
 	if (c.Control.TLSCert == "") != (c.Control.TLSKey == "") {
 		errs = append(errs, errors.New("control.tls_cert and control.tls_key go together"))
 	}
+	if slices.Contains(c.Tokens.Issuers, "") {
+		errs = append(errs, errors.New("tokens.issuers must not contain an empty string"))
+	}
 	if c.Tokens.JWKSRefresh == 0 {
 		c.Tokens.JWKSRefresh = duration(10 * time.Minute)
 	}
@@ -171,6 +233,22 @@ func (c *config) validate() error {
 		if runtime.GOOS == "linux" {
 			c.Tunnel.Sockets = runtime.GOMAXPROCS(0)
 		}
+	}
+	if c.Limits.DefaultRateMbps == 0 {
+		c.Limits.DefaultRateMbps = defaultRateMbps
+	}
+	if r := c.Limits.DefaultRateMbps; r != -1 && !(r >= 0.001 && r <= 1e6) {
+		errs = append(errs, errors.New("limits.default_rate_mbps must be from 0.001 to 1000000, "+
+			"or -1 for no limit"))
+	}
+	if c.Limits.DefaultTunnels < -1 {
+		errs = append(errs, errors.New("limits.default_tunnels must be positive, or -1 for no limit"))
+	}
+	if c.Limits.DefaultTunnels == 0 {
+		c.Limits.DefaultTunnels = defaultTunnels
+	}
+	if c.Limits.Burst < 0 {
+		errs = append(errs, errors.New("limits.burst must not be negative"))
 	}
 	if c.Tunnel.Address == "" {
 		c.Tunnel.Address = c.Tunnel.Listen
@@ -187,6 +265,20 @@ func (c *config) validate() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// limits returns the configuration of the registry's limits.
+func (c *config) limits() server.LimitsConfig {
+	rate := uint64(math.Round(max(c.Limits.DefaultRateMbps, 0) * 1e6))
+	return server.LimitsConfig{
+		Default: snaptun.Limits{
+			UpBPS: rate, DownBPS: rate, Tunnels: max(c.Limits.DefaultTunnels, 0),
+		},
+		Account: snaptun.AccountConfig{
+			Burst:     time.Duration(c.Limits.Burst),
+			MinPacket: c.Limits.MinPacket,
+		},
+	}
 }
 
 func parsePorts(s string) (gateway.PortRange, error) {

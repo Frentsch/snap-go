@@ -31,10 +31,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/frentsch/snap-go/snap/server"
+	"github.com/frentsch/snap-go/snap/snaptun"
 )
 
 const testPSSID = "ef16640f-0fa9-4360-be74-dbeec7ab4f9a"
@@ -97,7 +99,10 @@ func TestVerifyClaims(t *testing.T) {
 
 	c, err := v.Verify(context.Background(), s.sign(t, nil, v0Claims(exp)))
 	require.NoError(t, err)
-	assert.Equal(t, server.Claims{ID: "jti-v0", PSSID: testPSSID, Expiry: exp}, c)
+	assert.Equal(t, server.Claims{
+		ID: "jti-v0", PSSID: testPSSID, Subscription: uuid.MustParse(testPSSID), Expiry: exp,
+		Key: s.pub,
+	}, c)
 
 	c, err = v.Verify(context.Background(), s.sign(t, nil, v1Claims(exp)))
 	require.NoError(t, err)
@@ -105,8 +110,49 @@ func TestVerifyClaims(t *testing.T) {
 	assert.Equal(t, "jti-v1", c.ID)
 	assert.Equal(t, v1PSSID, c.PSSID)
 	assert.Equal(t, "ssr", c.Issuer)
-	assert.Equal(t, "snap", c.Audience)
+	assert.Equal(t, []string{"snap"}, c.Audience)
 	assert.Equal(t, exp, c.Expiry)
+	assert.Equal(t, v1PSSID, base64.RawURLEncoding.EncodeToString(
+		append([]byte{0}, c.Subscription[:]...)))
+	assert.Zero(t, c.Limits)
+}
+
+func TestVerifyLimits(t *testing.T) {
+	s := newSigner(t)
+	v := staticVerifier(t, s)
+	for name, tc := range map[string]struct {
+		claim any
+		want  snaptun.Limits
+		err   bool
+	}{
+		"all": {map[string]any{"up_bps": 5000000, "down_bps": 20000000, "tunnels": 4},
+			snaptun.Limits{UpBPS: 5e6, DownBPS: 20e6, Tunnels: 4}, false},
+		"one rate":      {map[string]any{"up_bps": 7}, snaptun.Limits{UpBPS: 7, DownBPS: 7}, false},
+		"other rate":    {map[string]any{"down_bps": 7}, snaptun.Limits{UpBPS: 7, DownBPS: 7}, false},
+		"tunnels only":  {map[string]any{"tunnels": 2}, snaptun.Limits{Tunnels: 2}, false},
+		"empty":         {map[string]any{}, snaptun.Limits{}, false},
+		"not an object": {claim: "20M", err: true},
+		"null":          {claim: json.RawMessage("null"), err: true},
+		"zero":          {claim: map[string]any{"up_bps": 0}, err: true},
+		"negative":      {claim: map[string]any{"up_bps": -1}, err: true},
+		"string":        {claim: map[string]any{"up_bps": "7"}, err: true},
+		"fraction":      {claim: map[string]any{"tunnels": 1.5}, err: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, claims := range []map[string]any{
+				v0Claims(time.Now().Add(time.Hour)), v1Claims(time.Now().Add(time.Hour)),
+			} {
+				claims[server.LimitsClaim] = tc.claim
+				c, err := v.Verify(context.Background(), s.sign(t, nil, claims))
+				if tc.err {
+					require.ErrorContains(t, err, server.LimitsClaim)
+					continue
+				}
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, c.Limits)
+			}
+		})
+	}
 }
 
 func TestVerifyRejects(t *testing.T) {
@@ -138,33 +184,96 @@ func TestVerifyRejects(t *testing.T) {
 		token string
 		err   string
 	}{
-		"wrong key":         {other.sign(t, nil, v0Claims(exp)), "invalid signature"},
-		"tampered":          {tampered, "invalid signature"},
-		"not a JWT":         {"abc.def", "three parts"},
-		"HS256":             {s.sign(t, map[string]any{"alg": "HS256"}, v0Claims(exp)), "algorithm"},
-		"none":              {s.sign(t, map[string]any{"alg": "none"}, v0Claims(exp)), "algorithm"},
-		"expired":           {s.sign(t, nil, v0Claims(time.Now().Add(-2*time.Minute))), "expired"},
-		"no exp":            {v0("exp", nil), "missing required claim exp"},
-		"float exp":         {v0("exp", 1.5e9+0.5), "exp"},
-		"no pssid":          {v0("pssid", nil), "pssid"},
-		"bad v0 pssid":      {v0("pssid", "x"), "pssid"},
-		"no jti":            {v0("jti", nil), "jti"},
-		"wrong audience":    {v1("aud", "other"), "audience"},
-		"version 2":         {v0("ver", 2), "unsupported SNAP token version: 2"},
-		"version string":    {v0("ver", "1"), "must be a number"},
-		"v1 without iss":    {v1("iss", nil), "iss"},
-		"v1 with v0 pssid":  {v1("pssid", testPSSID), "PSSID length"},
-		"v1 pssid version":  {v1("pssid", "AQ"+v1PSSID[2:]), "PSSID version"},
-		"v1 not valid yet":  {v1("nbf", time.Now().Add(2*time.Minute).Unix()), "not valid yet"},
-		"v0 not valid yet":  {v0("nbf", time.Now().Add(2*time.Minute).Unix()), "not valid yet"},
-		"bad nbf":           {v0("nbf", "soon"), "nbf"},
-		"v1 audience array": {v1("aud", []string{"snap"}), "aud"},
+		"wrong key":        {other.sign(t, nil, v0Claims(exp)), "invalid signature"},
+		"tampered":         {tampered, "invalid signature"},
+		"not a JWT":        {"abc.def", "three parts"},
+		"HS256":            {s.sign(t, map[string]any{"alg": "HS256"}, v0Claims(exp)), "algorithm"},
+		"none":             {s.sign(t, map[string]any{"alg": "none"}, v0Claims(exp)), "algorithm"},
+		"expired":          {s.sign(t, nil, v0Claims(time.Now().Add(-2*time.Minute))), "expired"},
+		"no exp":           {v0("exp", nil), "missing required claim exp"},
+		"float exp":        {v0("exp", 1.5e9+0.5), "exp"},
+		"no pssid":         {v0("pssid", nil), "pssid"},
+		"bad v0 pssid":     {v0("pssid", "x"), "pssid"},
+		"no jti":           {v0("jti", nil), "jti"},
+		"wrong audience":   {v1("aud", "other"), "audience"},
+		"version 2":        {v0("ver", 2), "unsupported SNAP token version: 2"},
+		"version string":   {v0("ver", "1"), "must be a number"},
+		"v1 without iss":   {v1("iss", nil), "iss"},
+		"v1 with v0 pssid": {v1("pssid", testPSSID), "PSSID length"},
+		"v1 pssid version": {v1("pssid", "AQ"+v1PSSID[2:]), "PSSID version"},
+		"v1 not valid yet": {v1("nbf", time.Now().Add(2*time.Minute).Unix()), "not valid yet"},
+		"v0 not valid yet": {v0("nbf", time.Now().Add(2*time.Minute).Unix()), "not valid yet"},
+		"bad nbf":          {v0("nbf", "soon"), "nbf"},
+		"v1 without aud":   {v1("aud", nil), "aud"},
+		"v1 other array":   {v1("aud", []string{"other"}), "audience"},
+		"null audience":    {v1("aud", json.RawMessage("null")), "aud"},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			_, err := v.Verify(context.Background(), tc.token)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.err)
+		})
+	}
+}
+
+// TestVerifyConfiguredChecks tests the checks that only apply if configured.
+func TestVerifyConfiguredChecks(t *testing.T) {
+	s := newSigner(t)
+	rate := map[string]any{"up_bps": 1000}
+	for name, tc := range map[string]struct {
+		cfg    server.VerifierConfig
+		v0     bool
+		claims map[string]any // nil removes the claim
+		err    string
+	}{
+		"own audience": {
+			server.VerifierConfig{Audience: "snap-1"}, false, map[string]any{"aud": "snap-1"}, ""},
+		"own audience of several": {
+			server.VerifierConfig{Audience: "snap-1"}, false,
+			map[string]any{"aud": []string{"snap-2", "snap-1"}}, ""},
+		"other SNAP": {
+			server.VerifierConfig{Audience: "snap-1"}, false,
+			map[string]any{"aud": []string{"snap-2"}}, "invalid audience"},
+		"any SNAP": {
+			server.VerifierConfig{Audience: "snap-1"}, false, nil, "invalid audience"},
+		"v0 without audience": {
+			server.VerifierConfig{Audience: "snap-1"}, true, nil, "missing required claim aud"},
+		"issuer": {
+			server.VerifierConfig{Issuers: []string{"aa", "ssr"}}, false, nil, ""},
+		"other issuer": {
+			server.VerifierConfig{Issuers: []string{"aa"}}, false, nil, "invalid issuer"},
+		"issuer array": {
+			server.VerifierConfig{Issuers: []string{"aa"}}, true,
+			map[string]any{"iss": []string{"aa"}}, "invalid issuer"},
+		"v0 without issuer": {
+			server.VerifierConfig{Issuers: []string{"aa"}}, true, nil, "missing required claim iss"},
+		"rate": {
+			server.VerifierConfig{RequireRate: true}, false,
+			map[string]any{server.LimitsClaim: rate}, ""},
+		"no limits": {
+			server.VerifierConfig{RequireRate: true}, false, nil, server.LimitsClaim},
+		"limits without rate": {
+			server.VerifierConfig{RequireRate: true}, false,
+			map[string]any{server.LimitsClaim: map[string]any{"tunnels": 3}}, server.LimitsClaim},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.cfg.StaticKey = s.pub
+			v, err := server.NewVerifier(tc.cfg)
+			require.NoError(t, err)
+			claims := v1Claims(time.Now().Add(time.Hour))
+			if tc.v0 {
+				claims = v0Claims(time.Now().Add(time.Hour))
+			}
+			for k, c := range tc.claims {
+				claims[k] = c
+			}
+			_, err = v.Verify(context.Background(), s.sign(t, nil, claims))
+			if tc.err == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.err)
+			}
 		})
 	}
 }
@@ -247,6 +356,12 @@ func (j *jwksServer) set(kid string, key ed25519.PublicKey) {
 	j.keys[kid] = key
 }
 
+func (j *jwksServer) remove(kid string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	delete(j.keys, kid)
+}
+
 func newStore(t *testing.T, url string, refresh time.Duration) *server.JWKSStore {
 	t.Helper()
 	store, err := server.NewJWKSStore(url, refresh)
@@ -317,6 +432,43 @@ func TestJWKSRefreshesPeriodically(t *testing.T) {
 		key, _ := store.Key(ctx, "k1")
 		return key.Equal(rotated.pub)
 	}, 2*time.Second, 10*time.Millisecond)
+}
+
+// TestJWKSRemovesKeys checks that a key is no longer valid after it disappears
+// from the set, but that the keys stay if a fetch fails or finds none.
+func TestJWKSRemovesKeys(t *testing.T) {
+	kept, removed := newSigner(t), newSigner(t)
+	j := newJWKSServer(t, map[string]ed25519.PublicKey{"k1": kept.pub, "k2": removed.pub})
+	updates := make(chan []ed25519.PublicKey, 100)
+	store, err := server.NewJWKSStore(j.URL, time.Hour,
+		server.WithJWKSOnUpdate(func(keys []ed25519.PublicKey) { updates <- keys }))
+	require.NoError(t, err)
+	defer store.Close()
+	ctx := context.Background()
+	has := func(kid string) bool {
+		_, ok := store.Key(ctx, kid)
+		return ok
+	}
+	fetch := func() { require.False(t, has("unknown")) } // waits for a fetch
+	require.True(t, has("k2"))
+	assert.Len(t, <-updates, 2)
+
+	j.remove("k2")
+	fetch()
+	assert.Equal(t, []ed25519.PublicKey{kept.pub}, <-updates)
+	assert.True(t, has("k1"))
+	assert.False(t, has("k2"))
+	for len(updates) > 0 {
+		<-updates
+	}
+
+	j.remove("k1")
+	fetch()
+	assert.True(t, has("k1"), "an empty set is taken for a mistake")
+	j.Close()
+	fetch()
+	assert.True(t, has("k1"))
+	assert.Empty(t, updates)
 }
 
 func TestJWKSUnreachable(t *testing.T) {

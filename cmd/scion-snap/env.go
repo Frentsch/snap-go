@@ -102,8 +102,9 @@ token from `+endhostTokenEnv+`. The tokens are renewed before they expire.
 (default $`+aaURLEnv+`)`)
 	e.aaFlag = fs.Lookup("aa")
 	fs.DurationVar(&e.aaValidity, "aa-token-validity", 0,
-		`Lifetime of the SNAP tokens to request from the AA, between 15m and 24h, for
-example 15m to test the renewal. 0 requests the AA's default (one hour).`)
+		`Lifetime of the SNAP tokens to request from the AA, between 2m and 24h, for
+example 2m to test the renewal. The AA can have a narrower range; the minimum
+of Anapaya's AA is 15m. 0 requests the AA's default.`)
 	fs.Uint16Var(&e.linkMTU, "snap-link-mtu", 0,
 		`MTU of the link to the SNAP. The tunnel carries SCION packets of up to this
 MTU minus 60 bytes, and path MTUs are capped at that. (default 1500)`)
@@ -146,8 +147,8 @@ func (e *environment) Validate() error {
 		return fmt.Errorf("--aa-token-validity requires --aa")
 	case e.aaValidity != 0 &&
 		(e.aaValidity < aa.MinValidity || e.aaValidity > aa.MaxValidity):
-		return fmt.Errorf("--aa-token-validity must be 0 or between %s and %s, "+
-			"the range of the AA", aa.MinValidity, aa.MaxValidity)
+		return fmt.Errorf("--aa-token-validity must be 0 or between %s and %s",
+			aa.MinValidity, aa.MaxValidity)
 	case e.aaURL != "" && e.apiKey == "":
 		return fmt.Errorf("--aa requires the API key in %s", apiKeyEnv)
 	}

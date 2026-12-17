@@ -15,6 +15,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/x509"
@@ -31,7 +32,8 @@ import (
 // Token validation parameters, those of the Rust SNAP (snap-control
 // SnapTokenVerifier with jsonwebtoken's defaults).
 const (
-	// Audience is the audience a SNAP token must have, if it has one.
+	// Audience is the audience of the tokens for any SNAP, the default of
+	// VerifierConfig.Audience.
 	Audience = "snap"
 	// Leeway is the clock skew allowed when checking the expiration and
 	// "not before" times.
@@ -56,6 +58,18 @@ type VerifierConfig struct {
 	StaticKey ed25519.PublicKey
 	// JWKS provides the keys for tokens with a key ID.
 	JWKS *JWKSStore
+
+	// Audience is the audience that tokens must have, such as an ID of this
+	// SNAP, so that tokens for other SNAPs are not valid here. If it is
+	// empty, tokens must have the audience "snap" if they have one, as with
+	// the Rust SNAP.
+	Audience string
+	// Issuers are the accepted issuers ("iss"). If there are none, the
+	// issuer is not checked, as in the Rust SNAP.
+	Issuers []string
+	// RequireRate rejects tokens that set no rate in LimitsClaim. Otherwise,
+	// the registry's default applies to them.
+	RequireRate bool
 }
 
 // Verifier verifies SNAP tokens: EdDSA (Ed25519) JWTs with the claims of
@@ -68,11 +82,13 @@ type VerifierConfig struct {
 //   - The token must not have expired more than Leeway ago. If it has an
 //     audience, it must include Audience.
 //   - Unlike the Rust SNAP, a "not before" time ("nbf") is checked if present:
-//     it must not be more than Leeway in the future.
+//     it must not be more than Leeway in the future. The audience of version 1
+//     tokens can be an array, too.
+//
+// VerifierConfig has further checks that the Rust SNAP does not have.
 type Verifier struct {
-	static ed25519.PublicKey
-	jwks   *JWKSStore
-	now    func() time.Time
+	cfg VerifierConfig
+	now func() time.Time
 }
 
 // NewVerifier creates a verifier.
@@ -84,7 +100,8 @@ func NewVerifier(cfg VerifierConfig) (*Verifier, error) {
 		return nil, fmt.Errorf("static key has %d bytes, want %d",
 			len(cfg.StaticKey), ed25519.PublicKeySize)
 	}
-	return &Verifier{static: cfg.StaticKey, jwks: cfg.JWKS, now: time.Now}, nil
+	cfg.Issuers = slices.Clone(cfg.Issuers)
+	return &Verifier{cfg: cfg, now: time.Now}, nil
 }
 
 // ParsePublicKeyPEM parses an Ed25519 public key in a PEM "PUBLIC KEY" block
@@ -127,10 +144,10 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Claims, error) {
 	if header.Alg != "EdDSA" {
 		return Claims{}, fmt.Errorf("unsupported JWT algorithm %q, want EdDSA", header.Alg)
 	}
-	key := v.static
-	if header.Kid != "" && v.jwks != nil {
+	key := v.cfg.StaticKey
+	if header.Kid != "" && v.cfg.JWKS != nil {
 		var ok bool
-		if key, ok = v.jwks.Key(ctx, header.Kid); !ok {
+		if key, ok = v.cfg.JWKS.Key(ctx, header.Kid); !ok {
 			return Claims{}, fmt.Errorf("%w '%s'", ErrUnknownKeyID, header.Kid)
 		}
 	}
@@ -155,18 +172,24 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Claims, error) {
 	if err != nil {
 		return Claims{}, fmt.Errorf("token verification failed: %w", err)
 	}
+	if v.cfg.RequireRate && claims.Limits.UpBPS == 0 { // then both are zero
+		return Claims{}, fmt.Errorf("token verification failed: no rate in claim %s", LimitsClaim)
+	}
+	claims.Key = key
 	return claims, nil
 }
 
 // validate checks the registered claims, as jsonwebtoken does with the Rust
 // SNAP's validation: "exp" is required and checked with Leeway, and "aud", a
 // string or an array of strings, must contain Audience if present. In
-// addition, "nbf" is checked with Leeway if present.
+// addition, "nbf" is checked with Leeway if present, and "aud" and "iss" as
+// configured.
 func (v *Verifier) validate(payload []byte) error {
 	var std struct {
 		Exp *json.RawMessage `json:"exp"`
 		Aud *json.RawMessage `json:"aud"`
 		Nbf *json.RawMessage `json:"nbf"`
+		Iss *json.RawMessage `json:"iss"`
 	}
 	if err := json.Unmarshal(payload, &std); err != nil {
 		return fmt.Errorf("decoding claims: %w", err)
@@ -191,18 +214,25 @@ func (v *Verifier) validate(payload []byte) error {
 			return errors.New("token is not valid yet")
 		}
 	}
-	if std.Aud != nil {
-		var one string
-		var many []string
-		switch {
-		case json.Unmarshal(*std.Aud, &one) == nil:
-			many = []string{one}
-		case json.Unmarshal(*std.Aud, &many) == nil:
-		default:
-			return errors.New("invalid claim aud")
+	if std.Aud != nil || v.cfg.Audience != "" {
+		if std.Aud == nil {
+			return errors.New("missing required claim aud")
 		}
-		if !slices.Contains(many, Audience) {
+		aud, err := parseAudience(*std.Aud)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(aud, cmp.Or(v.cfg.Audience, Audience)) {
 			return errors.New("invalid audience")
+		}
+	}
+	if len(v.cfg.Issuers) > 0 {
+		if std.Iss == nil {
+			return errors.New("missing required claim iss")
+		}
+		var iss string
+		if json.Unmarshal(*std.Iss, &iss) != nil || !slices.Contains(v.cfg.Issuers, iss) {
+			return errors.New("invalid issuer")
 		}
 	}
 	return nil

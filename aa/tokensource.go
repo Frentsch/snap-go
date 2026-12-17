@@ -36,11 +36,13 @@ const (
 	MinTokenLifetime = 10 * time.Second
 )
 
-// The range of token lifetimes that the AA issues. It clamps requested
-// lifetimes to it.
+// The range of token lifetimes that are useful to request. An AA clamps requests
+// to its own range, which can be narrower: the minimum of Anapaya's AA is 15m.
+// Tokens much shorter than MinValidity would be renewed without a pause, since
+// they are renewed RefreshThreshold before they expire.
 const (
-	MinValidity = 900 * time.Second
-	MaxValidity = 86400 * time.Second
+	MinValidity = 2 * time.Minute
+	MaxValidity = 24 * time.Hour
 )
 
 // DefaultDeviceID is the device ID that the Rust client bindings send if the
@@ -85,10 +87,9 @@ func WithDeviceID(id string) TokenSourceOption {
 }
 
 // WithValidity sets the lifetime of the tokens that the source requests from
-// the AA. The default, 0, requests the AA's default lifetime (one hour); the
-// AA clamps other values to [MinValidity, MaxValidity]. The shortest lifetime
-// is useful to test the renewal, which happens RefreshThreshold before a token
-// expires.
+// the AA. The default, 0, requests the AA's default lifetime; the AA clamps
+// other values to its range, see MinValidity. The shortest lifetime is useful to
+// test the renewal, which happens RefreshThreshold before a token expires.
 func WithValidity(validity time.Duration) TokenSourceOption {
 	return func(t *TokenSource) {
 		t.validity = int32(validity / time.Second)

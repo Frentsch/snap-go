@@ -45,6 +45,9 @@ var (
 		"time without progress after which BenchmarkThroughput counts packets as lost")
 	benchSockets = flag.Int("snapbench.sockets", runtime.GOMAXPROCS(0),
 		"sockets of the data plane in BenchmarkThroughput (snap-server's default)")
+	benchRate = flag.Uint64("snapbench.rate", 0,
+		"rate limit of the SNAP data plane in Mbit/s per direction, for all flows together; "+
+			"0 is no limit")
 	benchReadBuffer = flag.Int("snapbench.readbuffer", 0,
 		"receive buffer of the SNAP sockets in BenchmarkThroughput; "+
 			"0 is snaptun.DefaultReadBuffer, -1 the kernel's default")
@@ -72,7 +75,8 @@ var (
 //
 // Each flow has its own pair of sockets and, with SNAP, its own tunnel; all
 // tunnels share one data plane, with -snapbench.sockets sockets and
-// receive buffers of -snapbench.readbuffer. One benchmark iteration is one
+// receive buffers of -snapbench.readbuffer, and one account, with a rate limit
+// of -snapbench.rate. One benchmark iteration is one
 // packet. The sender keeps at most -snapbench.window packets in flight per flow, so that
 // the benchmark measures what the pipeline carries rather than how fast a
 // sender overruns a receiver. Packets missing after -snapbench.stall are
@@ -248,7 +252,12 @@ func startDataPlane(b *testing.B, linkMTU uint16) snet.UnderlayDialer {
 		b.Fatal(err)
 	}
 	registry := server.NewRegistry()
-	registry.Register(time.Now(), "bench", clientID.Public, time.Hour)
+	if _, err := registry.Register(time.Now(), server.Registration{
+		TokenID: "bench", Identity: clientID.Public, Lifetime: time.Hour,
+		Limits: snaptun.Limits{UpBPS: *benchRate * 1e6, DownBPS: *benchRate * 1e6},
+	}); err != nil {
+		b.Fatal(err)
+	}
 
 	gw, err := gateway.New(gateway.Config{
 		IA:         benchIA,

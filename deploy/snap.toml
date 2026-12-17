@@ -5,6 +5,12 @@
 # The AS's topology.json, from the edge router. It is read at startup only.
 topology = "/etc/snap-server/topology.json"
 log_level = "info"
+# Keeps the clients' registrations and addresses across restarts. systemd
+# creates the directory.
+state_file = "/var/lib/snap-server/state.json"
+# Records which subscription had which SCION address and port, to trace abuse.
+# Delete old records yourself; see "Address log" in the README.
+# address_log = "/var/lib/snap-server/addresses.log"
 
 [tunnel]
 # UDP port for the clients' tunnels. It must not be in gateway.ports.
@@ -43,6 +49,17 @@ public_key = """
 MCowBQYDK2VwAyEAHBNM+IwLKlgnHFGlq2HlhCoWQbNxJuqyvjqE1v1K1sE=
 -----END PUBLIC KEY-----
 """
+# With an AA of your own, use these instead of public_key; see "Token checks of
+# the SNAP" in the README.
+# jwks_url = "https://keys.example.org/jwks.json"
+# audience = "snap-zrh1"
+# issuers = ["aa.example.org"]
+# require_rate = true
+
+[metrics]
+# Prometheus metrics at http://127.0.0.1:40002/metrics, with the usage of each
+# subscription. There is no access control: do not listen on a public address.
+listen = "127.0.0.1:40002"
 
 [endhost_api]
 # Announces this SNAP to clients and serves path segments from the AS's
