@@ -331,7 +331,7 @@ Go ignores the `replace` of a dependency, so a module that imports snap-go
 needs the same line in its own `go.mod`.
 
 To build against a local scion checkout, use a `go.work` file or, for the
-deployment binaries, `SCION_DIR=../scion deploy/build.sh`.
+deployment binaries, `SCION_DIR=/path/to/scion deploy/build.sh`.
 
 The interoperability test against Anapaya's Rust SNAP (PocketSCION) runs when
 `SNAP_INTEROP_ENDHOST_API` and `SNAP_INTEROP_AA` are set; see
