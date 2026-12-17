@@ -126,8 +126,8 @@ func CheckURL(rawURL string) error {
 
 // AuthenticateByKey exchanges the API key for a SNAP token. deviceID
 // identifies the device. validity is the requested lifetime of the token in
-// seconds; 0 requests the default of the AA (3600 s), and the AA clamps other
-// values to [900, 86400].
+// seconds; 0 requests the default of the AA, and the AA clamps other values to
+// its range. For Anapaya's AA these are 3600 and [900, 86400].
 func (c *Client) AuthenticateByKey(
 	ctx context.Context,
 	apiKey string,
