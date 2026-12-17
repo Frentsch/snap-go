@@ -86,16 +86,24 @@ func TestLoadConfig(t *testing.T) {
 	assert.Equal(t, -1, c.Gateway.ReadBuffer)
 }
 
-// TestSampleConfig checks that the sample configuration in deploy is valid and
-// that its token key parses.
-func TestSampleConfig(t *testing.T) {
-	c, err := loadConfig("../../deploy/snap.toml")
-	require.NoError(t, err)
-	assert.NotEmpty(t, c.Tokens.PublicKey)
-	v, jwks, err := newVerifier(c, slog.New(slog.DiscardHandler))
-	require.NoError(t, err)
-	assert.NotNil(t, v)
-	assert.Nil(t, jwks)
+// TestSampleConfigs checks that the sample configurations in deploy are valid
+// and that their token keys parse.
+func TestSampleConfigs(t *testing.T) {
+	for _, name := range []string{"snap.toml", "snap-test.toml"} {
+		t.Run(name, func(t *testing.T) {
+			b, err := os.ReadFile(filepath.Join("../../deploy", name))
+			require.NoError(t, err)
+			content := strings.NewReplacer("CLIENT_IP", "192.0.2.10", "AS_IP", "10.0.0.10").
+				Replace(string(b))
+			c, err := loadConfig(writeConfig(t, content))
+			require.NoError(t, err)
+			assert.NotEmpty(t, c.Tokens.PublicKey)
+			v, jwks, err := newVerifier(c, slog.New(slog.DiscardHandler))
+			require.NoError(t, err)
+			assert.NotNil(t, v)
+			assert.Nil(t, jwks)
+		})
+	}
 }
 
 func TestLoadConfigErrors(t *testing.T) {

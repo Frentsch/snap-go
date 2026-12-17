@@ -337,6 +337,130 @@ The interoperability test against Anapaya's Rust SNAP (PocketSCION) runs when
 `SNAP_INTEROP_ENDHOST_API` and `SNAP_INTEROP_AA` are set; see
 `snap/interop_test.go`.
 
+## Deploy a SNAP
+
+### Quick test
+
+This runs a SNAP from a directory on a host in the SCION AS, without root,
+systemd or a certificate. The host needs neither Go nor a SCION installation.
+
+1. Build the binaries and copy the server, the test configuration and the AS's
+   `topology.json` to the host:
+
+   ```sh
+   deploy/build.sh
+   scp dist/snap-server <host>:
+   scp deploy/snap-test.toml <host>:snap.toml
+   scp topology.json <host>:
+   ```
+
+2. On the host, replace `CLIENT_IP` and `AS_IP` in `snap.toml`, create the
+   tunnel key once, and start the server:
+
+   ```sh
+   (umask 077; ./snap-server keygen > tunnel.key)
+   ./snap-server --config snap.toml
+   ```
+
+   With Go and this repository on the host,
+   `go run ./cmd/snap-server --config snap.toml` does the same.
+
+3. On a client, with a token signed with the secret key of `tokens.public_key`:
+
+   ```sh
+   export SCION_ENDHOST_TOKEN=<token>
+   snap="--endhost-api http://<CLIENT_IP>:40001 --underlay snap"
+   dist/scion-snap showpaths <ISD-AS> $snap
+   dist/scion-snap ping <ISD-AS>,<IP> $snap
+   ```
+
+   Every client needs a token of its own. The configuration contains the key of
+   our team, which issues the tokens for it. To issue them yourself, see step 2
+   of [Permanent installation](#permanent-installation).
+
+The control plane uses plain HTTP here; see
+[Without a certificate](#without-a-certificate) for the risks, and step 5 of the
+permanent installation for the ports to open.
+
+### Permanent installation
+
+`snap-server` runs as a systemd service. The host needs:
+
+- an IP address of its own in the AS, with UDP connectivity to the internal
+  addresses of all border routers and no NAT in between, and TCP connectivity
+  to the control service;
+- an address that clients can reach, which may be the same one;
+- the AS's `topology.json`;
+- a TLS certificate for the host name that clients use.
+
+1. **Build** static binaries into `dist/` (`GOARCH=arm64` for ARM hosts):
+
+   ```sh
+   deploy/build.sh
+   ```
+
+2. **Create the token key.** The SNAP accepts every token that is signed with
+   the secret key `token.key`, so keep it off the SNAP host:
+
+   ```sh
+   mkdir -m 700 secrets
+   dist/snap-token keygen secrets
+   ```
+
+3. **Configure.** Copy [`deploy/snap.toml`](deploy/snap.toml), change the values
+   marked `CHANGE`, and replace `tokens.public_key` with the contents of
+   `secrets/token.pub`. With the key of the sample, the SNAP would accept
+   tokens that others issue.
+
+4. **Install.** Copy `dist/snap-server`, `deploy/snap-server.service`, your
+   `snap.toml`, `topology.json`, and the certificate and its key as `tls.crt`
+   and `tls.key` to the host. Then, as root in the directory with these files:
+
+   ```sh
+   install -m 755 snap-server /usr/local/bin/
+   install -d /etc/snap-server
+   install -m 644 snap.toml topology.json /etc/snap-server/
+   install -m 600 tls.crt tls.key /etc/snap-server/
+   (umask 077; snap-server keygen > /etc/snap-server/tunnel.key)
+   install -m 644 snap-server.service /etc/systemd/system/
+   systemctl daemon-reload
+   systemctl enable --now snap-server
+   ```
+
+   `journalctl -u snap-server` shows the log. Restart the service after
+   changing the configuration, `topology.json` or the certificate.
+
+5. **Open the ports** (those of the sample configuration):
+
+   | Port | From |
+   | --- | --- |
+   | UDP 40000 (`tunnel.listen`) | Clients |
+   | TCP 40001 (`control.listen`) | Clients |
+   | UDP 31000-32767 (`gateway.ports`) | The AS's internal network only |
+   | UDP 30041 (SCMP requests) | The AS's internal network only |
+
+   Clients do not connect to the last two. The gateway does not check who sent
+   the packets that arrive there.
+
+6. **Test** from a client. Give every client a token of its own, because the
+   SNAP keeps one tunnel identity per token:
+
+   ```sh
+   export SCION_ENDHOST_TOKEN=$(dist/snap-token sign secrets/token.key 24h)
+   snap="--endhost-api https://snap.example.org:40001 --underlay snap"
+   dist/scion-snap showpaths <ISD-AS> $snap
+   dist/scion-snap ping <ISD-AS>,<IP> $snap
+   ```
+
+### Without a certificate
+
+For a test, the control plane can run over plain HTTP: remove `tls_cert` and
+`tls_key` from `snap.toml` and the two `LoadCredential=tls` lines from the unit,
+skip `tls.crt` and `tls.key` in step 4, and use `http://` in `control.url` and
+`--endhost-api`. The tunnels are still encrypted, but whoever can read the
+control plane's traffic can steal the tokens, and whoever can change it can
+intercept the tunnels.
+
 ## Generated code
 
 ```sh
