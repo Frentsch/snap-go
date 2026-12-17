@@ -54,35 +54,63 @@ func ParseMode(s string) (Mode, error) {
 	}
 }
 
+// UnderlayLister is a connector that knows the underlays of the local AS,
+// such as endhost.Connector, which reports what the endhost API lists.
+type UnderlayLister interface {
+	Underlays() endhost.Underlays
+}
+
 // Select returns the underlay dialer for the SCION sockets of a host, or nil
-// for the UDP underlay, which snet uses when SCIONNetwork.Underlay is nil.
+// for the UDP underlay, which snet uses when SCIONNetwork.Underlay is nil,
+// and the connector for the host's paths.
 //
-// A SNAP requires a connector from the endhost API (endhost.Connector),
-// which lists the SNAPs of the local AS. With a SNAP, Select sets the SNAP
-// data plane as the next hop of the connector's paths. ts authenticates the
-// host at the SNAP; it is usually the same token source as for the endhost
-// API.
+// A SNAP requires a connector that lists the SNAPs of the local AS
+// (UnderlayLister), such as the endhost API's. With a SNAP, the returned
+// connector wraps conn: the next hop of its paths is the SNAP data plane,
+// and their MTU and the local AS's are at most the tunnel's MTU, the largest
+// SCION packet that the tunnel carries. Use it instead of conn. With the UDP
+// underlay, it is conn. ts authenticates the host at the SNAP; it is usually
+// the same token source as for the endhost API. linkMTU is the MTU of the
+// link to the SNAP; zero means snaptun.DefaultLinkMTU.
 func Select(
 	ctx context.Context,
 	conn daemon.Connector,
 	mode Mode,
 	ts endhost.TokenSource,
-) (snet.UnderlayDialer, error) {
+	linkMTU uint16,
+) (snet.UnderlayDialer, daemon.Connector, error) {
+	dialer, err := selectSNAP(ctx, conn, mode, ts, linkMTU)
+	if err != nil || dialer == nil {
+		return nil, conn, err
+	}
+	return dialer, newSNAPConnector(conn,
+		net.UDPAddrFromAddrPort(dialer.DataPlane().Address), dialer.MTU()), nil
+}
+
+// selectSNAP returns a dialer for a SNAP of the local AS, or nil for the UDP
+// underlay.
+func selectSNAP(
+	ctx context.Context,
+	conn daemon.Connector,
+	mode Mode,
+	ts endhost.TokenSource,
+	linkMTU uint16,
+) (*snap.Dialer, error) {
 	if mode == UDP {
 		return nil, nil
 	}
-	ec, ok := conn.(endhost.Connector)
+	ul, ok := conn.(UnderlayLister)
 	if !ok {
 		if mode == SNAP {
 			return nil, serrors.New("the SNAP underlay requires the endhost API")
 		}
 		return nil, nil
 	}
-	localIA, err := ec.LocalIA(ctx)
+	localIA, err := conn.LocalIA(ctx)
 	if err != nil {
 		return nil, err
 	}
-	u := ec.Underlays()
+	u := ul.Underlays()
 	var snaps []endhost.Snap
 	for _, s := range u.Snaps {
 		for _, ia := range s.IAs {
@@ -112,15 +140,15 @@ func Select(
 		dialer, err := snap.NewDialer(ctx, snap.Config{
 			ControlURL:  s.Address,
 			TokenSource: ts,
+			LinkMTU:     linkMTU,
 		})
 		if err != nil {
 			log.Debug("SNAP not usable", "control", s.Address, "err", err)
 			lastErr = err
 			continue
 		}
-		ec.SetDefaultNextHop(net.UDPAddrFromAddrPort(dialer.DataPlane().Address))
 		log.Debug("Using SNAP underlay", "control", s.Address,
-			"data_plane", dialer.DataPlane().Address)
+			"data_plane", dialer.DataPlane().Address, "mtu", dialer.MTU())
 		return dialer, nil
 	}
 	return nil, serrors.Wrap("no usable SNAP", lastErr)

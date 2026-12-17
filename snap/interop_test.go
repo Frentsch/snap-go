@@ -35,6 +35,7 @@ import (
 
 	"github.com/frentsch/snap-go/endhost"
 	"github.com/frentsch/snap-go/snap"
+	"github.com/frentsch/snap-go/underlay"
 )
 
 // The interoperability test runs against a PocketSCION network with SNAPs,
@@ -126,15 +127,20 @@ func TestPocketSCIONInterop(t *testing.T) {
 	})
 
 	t.Run("SCMP echo through snet", func(t *testing.T) {
-		conn, err := endhost.NewConnector(ctx, client,
-			endhost.WithDefaultNextHop(net.UDPAddrFromAddrPort(dp.Address)))
+		inner, err := endhost.NewConnector(ctx, client)
 		require.NoError(t, err)
+		// The SNAP underlay's connector sets the data plane as the next hop
+		// and caps the path MTU at the tunnel's.
+		snapDialer, conn, err := underlay.Select(ctx, inner, underlay.SNAP, token, 0)
+		require.NoError(t, err)
+		defer snapDialer.(*snap.Dialer).Close()
 		localIA, err := conn.LocalIA(ctx)
 		require.NoError(t, err)
 		paths, err := conn.Paths(ctx, dst, 0, types.PathReqFlags{})
 		require.NoError(t, err)
 		require.NotEmpty(t, paths)
 		t.Logf("path: %s", paths[0])
+		assert.LessOrEqual(t, paths[0].Metadata().MTU, uint16(1440))
 
 		replies := make(chan snet.SCMPEchoReply, 1)
 		network := &snet.SCIONNetwork{
@@ -144,7 +150,7 @@ func TestPocketSCIONInterop(t *testing.T) {
 				Interface: func(uint16) (netip.AddrPort, bool) { return netip.AddrPort{}, false },
 			},
 			SCMPHandler: echoHandler{replies: replies},
-			Underlay:    dialer,
+			Underlay:    snapDialer.(*snap.Dialer),
 		}
 		pconn, err := network.OpenRaw(ctx, nil)
 		require.NoError(t, err)

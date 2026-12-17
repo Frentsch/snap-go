@@ -1,0 +1,59 @@
+# systemd unit for snap-server (systemd 247 or later). To install, as root:
+#
+#   install -m 755 snap-server /usr/local/bin/
+#   install -d /etc/snap-server
+#   install -m 644 snap.toml topology.json /etc/snap-server/
+#   install -m 600 tls.crt tls.key /etc/snap-server/
+#   (umask 077; snap-server keygen > /etc/snap-server/tunnel.key)
+#   install -m 644 snap-server.service /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now snap-server
+#
+# Restart it after changing the configuration, topology.json or the
+# certificate.
+
+[Unit]
+Description=SCION SNAP server
+Wants=network-online.target
+After=network-online.target
+# Keep trying, for example until the gateway address is configured.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/snap-server --config /etc/snap-server/snap.toml
+Restart=on-failure
+RestartSec=5
+
+# The process runs as an unprivileged user of its own. systemd hands it the
+# keys, so the files in /etc/snap-server can belong to root only.
+DynamicUser=yes
+LoadCredential=tunnel.key:/etc/snap-server/tunnel.key
+LoadCredential=tls.crt:/etc/snap-server/tls.crt
+LoadCredential=tls.key:/etc/snap-server/tls.key
+
+# One socket per open tunnel.
+LimitNOFILE=65536
+
+# For full receive buffers, set net.core.rmem_max=4194304 with sysctl.
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

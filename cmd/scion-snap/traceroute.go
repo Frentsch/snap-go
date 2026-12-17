@@ -116,7 +116,7 @@ On other errors, traceroute will exit with code 2.
 
 			sd, err := envFlags.Connect(traceCtx)
 			if err != nil {
-				return serrors.Wrap("getting daemon connector", err)
+				return serrors.Wrap("connecting to the daemon or the endhost API", err)
 			}
 
 			defer func(sd daemon.Connector) {
@@ -126,7 +126,7 @@ On other errors, traceroute will exit with code 2.
 				}
 			}(sd)
 
-			underlay, err := envFlags.Underlay(traceCtx, sd)
+			underlay, sd, err := envFlags.Underlay(traceCtx, sd)
 			if err != nil {
 				return serrors.Wrap("setting up the underlay", err)
 			}

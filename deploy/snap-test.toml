@@ -1,0 +1,35 @@
+# Configuration of snap-server for a quick test: no systemd, no certificate.
+# See "Quick test" in the README. For a permanent SNAP, use snap.toml.
+#
+# Replace CLIENT_IP with the address at which clients reach this host, and
+# AS_IP with this host's own address in the AS. They can be the same. The files
+# are relative to the directory in which snap-server is started.
+
+topology = "topology.json"
+
+[tunnel]
+listen = "0.0.0.0:40000"
+address = "CLIENT_IP:40000"
+key_file = "tunnel.key"
+
+[gateway]
+address = "AS_IP"
+# Must be inside "dispatched_ports" of topology.json.
+ports = "31000-32767"
+
+[control]
+listen = "0.0.0.0:40001"
+# Plain HTTP: tokens and the tunnel's public key are sent unprotected.
+url = "http://CLIENT_IP:40001"
+
+[tokens]
+# The team's test key. To issue tokens yourself, replace it with your own; see
+# "snap-token keygen".
+public_key = """
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAHBNM+IwLKlgnHFGlq2HlhCoWQbNxJuqyvjqE1v1K1sE=
+-----END PUBLIC KEY-----
+"""
+
+[endhost_api]
+enabled = true

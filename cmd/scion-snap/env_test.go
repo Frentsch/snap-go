@@ -110,7 +110,7 @@ func TestEnvironmentUnderlayMode(t *testing.T) {
 			e := newEnv(t, tc.flags, tc.env)
 			// Without the endhost API, every valid mode except "snap" falls
 			// back to the UDP underlay; "snap" is an error.
-			_, err := e.Underlay(context.Background(), nil)
+			_, _, err := e.Underlay(context.Background(), nil)
 			if tc.wantErr {
 				assert.ErrorContains(t, err, "invalid underlay")
 			} else if e.underlay != "snap" {
@@ -174,6 +174,27 @@ func TestEnvironmentAAValidation(t *testing.T) {
 		"API key without AA": {
 			flags: api,
 			env:   map[string]string{apiKeyEnv: "aakey_x"},
+			want:  "requires --aa",
+		},
+		"token validity": {
+			flags: append([]string{"--aa", "https://aa.example.org",
+				"--aa-token-validity", "15m"}, api...),
+			env: map[string]string{apiKeyEnv: "aakey_x"},
+		},
+		"token validity too short": {
+			flags: append([]string{"--aa", "https://aa.example.org",
+				"--aa-token-validity", "3m"}, api...),
+			env:  map[string]string{apiKeyEnv: "aakey_x"},
+			want: "between 15m0s and 24h0m0s",
+		},
+		"token validity too long": {
+			flags: append([]string{"--aa", "https://aa.example.org",
+				"--aa-token-validity", "48h"}, api...),
+			env:  map[string]string{apiKeyEnv: "aakey_x"},
+			want: "between 15m0s and 24h0m0s",
+		},
+		"token validity without AA": {
+			flags: append([]string{"--aa-token-validity", "15m"}, api...),
 			want:  "requires --aa",
 		},
 		"AA without API key": {

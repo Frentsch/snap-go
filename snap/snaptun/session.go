@@ -59,9 +59,17 @@ func newSession(localIndex, peerIndex uint32, keys sessionKeys, created time.Tim
 	}
 }
 
-// seal returns the data message that carries plaintext. An empty plaintext
-// is a keepalive.
+// seal returns the data message that carries plaintext, in new memory. An
+// empty plaintext is a keepalive.
 func (s *session) seal(plaintext []byte) ([]byte, error) {
+	return s.appendSealed(make([]byte, 0, len(plaintext)+dataOverhead), plaintext)
+}
+
+// appendSealed appends the data message that carries plaintext to dst and
+// returns the extended slice. It does not allocate if dst has dataOverhead
+// bytes of capacity more than plaintext needs. plaintext must not overlap
+// that capacity.
+func (s *session) appendSealed(dst, plaintext []byte) ([]byte, error) {
 	s.sendMu.Lock()
 	counter := s.sendCounter
 	if counter >= rejectAfterMessages {
@@ -71,13 +79,21 @@ func (s *session) seal(plaintext []byte) ([]byte, error) {
 	s.sendCounter++
 	s.sendMu.Unlock()
 
-	pkt := make([]byte, dataHeaderLen, dataHeaderLen+len(plaintext)+aeadTagLen)
-	putDataHeader(pkt, s.peerIndex, counter)
-	return s.sendAEAD.Seal(pkt, nonce(counter), plaintext, nil), nil
+	// The nonce is four zero bytes and the counter, which is the header from
+	// the receiver index on while the index is still zero. Using it there
+	// saves allocating the nonce.
+	start := len(dst)
+	var hdr [dataHeaderLen]byte
+	dst = append(dst, hdr[:]...)
+	putDataHeader(dst[start:], 0, counter)
+	dst = s.sendAEAD.Seal(dst, dst[start+dataNonceOff:start+dataHeaderLen], plaintext, nil)
+	putDataHeader(dst[start:], s.peerIndex, counter)
+	return dst, nil
 }
 
-// open authenticates and decrypts a data message. It rejects replayed
-// messages.
+// open authenticates and decrypts a data message in place: the plaintext is
+// part of pkt, and the rest of pkt is of no use afterwards. It rejects
+// replayed messages.
 func (s *session) open(pkt []byte, hdr dataHeader) ([]byte, error) {
 	s.recvMu.Lock()
 	ok := s.replay.check(hdr.counter)
@@ -85,7 +101,10 @@ func (s *session) open(pkt []byte, hdr dataHeader) ([]byte, error) {
 	if !ok {
 		return nil, serrors.New("replayed or too old counter", "counter", hdr.counter)
 	}
-	plain, err := s.recvAEAD.Open(nil, nonce(hdr.counter), pkt[dataHeaderLen:], nil)
+	// As in appendSealed, the header without the index is the nonce.
+	putDataHeader(pkt, 0, hdr.counter)
+	ciphertext := pkt[dataHeaderLen:]
+	plain, err := s.recvAEAD.Open(ciphertext[:0], pkt[dataNonceOff:dataHeaderLen], ciphertext, nil)
 	if err != nil {
 		return nil, errDecrypt
 	}

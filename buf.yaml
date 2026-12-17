@@ -23,3 +23,9 @@ lint:
     # (scion-sdk, PocketSCION) define.
     SERVICE_SUFFIX:
       - proto/anapaya/snap/v1
+    # The discovery service is a copy of Anapaya's definition, whose message
+    # names are kept so that the RPC paths and payloads match.
+    RPC_REQUEST_STANDARD_NAME:
+      - proto/endhost/discovery/v1
+    RPC_RESPONSE_STANDARD_NAME:
+      - proto/endhost/discovery/v1
